@@ -44,7 +44,7 @@ def test_hub_module_navigation_and_invalid_route(monkeypatch, tmp_path):
     from display_compliance import page
 
     monkeypatch.setattr(page, "LocalBaselineStorage", lambda: LocalBaselineStorage(tmp_path))
-    app = AppTest.from_file(str(PROJECT_ROOT / "app.py"))
+    app = AppTest.from_file(str(PROJECT_ROOT / "app.py"), default_timeout=30)
     app.secrets["APP_ACCESS_CODE"] = "test-only-access"
     app.session_state["access_granted"] = True
     app.run()

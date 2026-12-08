@@ -933,11 +933,13 @@ def render_display_compliance_view() -> None:
             format_func=lambda value: side_options[value].name,
             key=f"display_compliance_selected_side_{baseline.baseline_id}",
         )
-        _render_candidate_detection(
-            storage=storage,
-            baseline=baseline,
-            side_id=selected_side_id,
-        )
+        _render_automatic_mapping(storage, baseline, selected_side_id)
+        with st.expander("Advanced mapping tools and local detection diagnostics"):
+            _render_candidate_detection(
+                storage=storage,
+                baseline=baseline,
+                side_id=selected_side_id,
+            )
         _render_product_review(storage, baseline, selected_side_id)
     else:
         st.info(
@@ -973,18 +975,19 @@ def _render_product_review(storage, baseline, side_id):
     side = next(s for s in baseline.sides if s.side_id == side_id)
     context = f"{baseline.baseline_id}_{baseline.revision}_{side_id}"
     st.subheader("Product Review")
-    st.caption("MOCK suggestions do not recognize the photo. Enter actual products and variants. Save corrections, then confirm the saved identity.")
+    st.caption("Generated names and coordinates are suggestions. Inspect each crop and visible variants; save corrections, then confirm the saved identity.")
     readonly = baseline.status != "draft"
     if side.regions:
         if not readonly:
-            regenerate = st.checkbox("Explicitly replace saved product review with new mock results", key=f"regen_{context}")
-            if st.button("Regenerate Mock Products" if regenerate else "Run / Reuse Mock Products", key=f"recognize_{context}"):
-                try:
-                    recognize_products(storage, baseline, side_id, regenerate=regenerate)
-                except (OSError, ValueError) as exc:
-                    st.error(str(exc))
-                else:
-                    st.rerun()
+            with st.expander("Developer mock identity test (does not map or recognize this photo)"):
+                regenerate = st.checkbox("Explicitly replace saved product review with new mock results", key=f"regen_{context}")
+                if st.button("Regenerate Mock Products" if regenerate else "Run / Reuse Mock Products", key=f"recognize_{context}"):
+                    try:
+                        recognize_products(storage, baseline, side_id, regenerate=regenerate)
+                    except (OSError, ValueError) as exc:
+                        st.error(str(exc))
+                    else:
+                        st.rerun()
         labels = {r.region_id: f"{i}. {r.label or 'Position'} [{r.region_id}]" for i, r in enumerate(side.regions, 1)}
         selected = st.selectbox("Review Position", list(labels), format_func=lambda x: labels[x], key=f"review_{context}")
         region = next(r for r in side.regions if r.region_id == selected)
@@ -1009,6 +1012,19 @@ def _render_product_review(storage, baseline, side_id):
                 st.error(str(exc))
             else:
                 st.rerun()
+    if not readonly:
+        from .lifecycle import confirm_coverage
+        st.subheader("Review Mapping Coverage")
+        st.write("Inspect the entire reference, including areas with no box. Confirm every front-facing product lane is mapped, one box per lane rather than per package behind it; exclude storage compartments, background, and shelf gaps. Confirm expected products and relevant variants are correct.")
+        checked = st.checkbox("I have checked all lanes, exclusions, products, and variants on this side", value=side.coverage_confirmed, key=f"coverage_{context}")
+        if st.button("Save Coverage Confirmation", disabled=not checked, key=f"save_coverage_{context}"):
+            try:
+                confirm_coverage(storage, baseline, side_id)
+            except (OSError, ValueError) as exc:
+                st.error(str(exc))
+            else:
+                st.rerun()
+    st.caption("Coverage confirmed by a person" if side.coverage_confirmed else "Coverage is unconfirmed; a nonempty map does not prove completeness.")
     if not readonly and st.button("Approve Baseline", key=f"approve_{context}"):
         try:
             storage.approve(baseline.baseline_id, expected_revision=baseline.revision)
@@ -1018,7 +1034,7 @@ def _render_product_review(storage, baseline, side_id):
             st.rerun()
     with st.expander("Baseline Setup Diagnostics"):
         records = storage.load_attempts(baseline.baseline_id)
-        st.caption("One-time setup operations. Mock/local API cost is zero by definition; usage is unknown. No recurring inspection cost projection.")
+        st.caption("One-time baseline setup. Paid-provider usage is recorded when reported; unavailable cost or usage stays unknown. Mock/local external API cost is zero by definition. No recurring inspection cost projection.")
         if records:
             st.dataframe([{k: r[k] for k in ("attempt_id", "operation", "side_id", "success", "duration_seconds", "reused")} for r in records], hide_index=True)
             st.download_button("Download Diagnostics JSON", json.dumps(records, indent=2), file_name="baseline_attempts.json", mime="application/json")
@@ -1027,3 +1043,104 @@ def _render_product_review(storage, baseline, side_id):
             writer.writeheader()
             writer.writerows([{k: json.dumps(v) if isinstance(v, (dict, list)) else v for k, v in r.items()} for r in records])
             st.download_button("Download Diagnostics CSV", output.getvalue(), file_name="baseline_attempts.csv", mime="text/csv")
+
+
+def _render_automatic_mapping(storage, baseline, side_id):
+    """Primary automatic-first journey; only button actions execute providers."""
+    from io import BytesIO
+    from PIL import Image
+    from .automatic_mapping import generate_placement_map, accept_mapping_draft
+    from .vision_provider import MappingSettings, OpenAIAutomaticMappingProvider, MappingProviderFailure
+
+    side = next(s for s in baseline.sides if s.side_id == side_id)
+    context = f"{baseline.baseline_id}_{side_id}_{baseline.revision}"
+    draft_key = f"automatic_map_{baseline.baseline_id}_{side_id}"
+    st.subheader("Placement Map")
+    st.caption("Automatically locate front-facing product lanes and suggest visible identities. Review the entire photo before approval.")
+    if baseline.status == "draft":
+        try:
+            try:
+                secrets = st.secrets.to_dict()
+            except (FileNotFoundError, st.errors.StreamlitSecretNotFoundError):
+                secrets = {}
+            settings = MappingSettings.from_server(secrets)
+        except ValueError as exc:
+            st.warning(str(exc))
+            settings = MappingSettings()
+        reason = settings.unavailable_reason
+        if reason:
+            st.info(reason+" Manual corrections and saved maps remain available. Mock results are not an automatic mapping substitute.")
+        enabled = st.checkbox("Enable automatic processing for this reference", value=False, disabled=bool(reason), key=f"auto_enabled_{context}")
+        pending = st.session_state.get(draft_key)
+        replace_review = st.checkbox("Explicitly regenerate and replace the saved or generated map after review", key=f"auto_replace_{context}") if side.regions or pending else False
+        st.caption(f"One request, one image at most {settings.max_side}px on its longest side, model {settings.model}. No automatic retries or follow-up passes. External API charges may apply when enabled.")
+        if st.button("Generate Placement Map", type="primary", disabled=bool(reason) or not enabled, key=f"generate_map_{context}"):
+            try:
+                if pending is not None and not replace_review:
+                    st.info("Unsaved generated map retained; no new provider request. Explicitly regenerate to replace it.")
+                else:
+                    with st.spinner("Generating a placement map for review..."):
+                        result = generate_placement_map(storage, baseline, side_id, OpenAIAutomaticMappingProvider(settings), regenerate=replace_review)
+                    if result.reused:
+                        st.info("Saved map reused; no provider request was made.")
+                    else:
+                        st.session_state[draft_key] = result
+            except (OSError, ValueError, MappingProviderFailure) as exc:
+                st.error(str(exc))
+    generated = st.session_state.get(draft_key)
+    if generated is not None and generated.baseline_revision != baseline.revision:
+        st.warning("Unsaved generated map is from an earlier revision. Discard it before generating again; current saved work is preserved.")
+    regions = generated.regions if generated is not None else side.regions
+    products = generated.products if generated is not None else [p for p in baseline.products if p.reference_side_id == side_id]
+    image_bytes = storage.load_side_reference_image_bytes(baseline, side_id)
+    st.image(_mapping_preview(image_bytes=image_bytes, regions=regions), caption="Unsaved generated suggestions" if generated else "Saved placement map (numbered positions)", use_container_width=True)
+    warnings = generated.warnings if generated else side.mapping_warnings
+    for warning in warnings:
+        st.warning(warning)
+    provenance = generated.provenance if generated else side.mapping_provenance
+    if provenance:
+        st.caption(f"Source: {provenance.get('provider')} / {provenance.get('model')} ({provenance.get('execution_kind')}). Coverage reported by provider: {provenance.get('provider_coverage')}; human coverage confirmation is still required.")
+        if provenance.get("execution_kind") == "mock":
+            st.warning("MOCK/API-STUB map: software test data, not recognition of this photograph.")
+    if regions:
+        by_id = {p.product_id: p for p in products}
+        st.dataframe([dict(Position=f"{i}. {r.label}", Product=by_id[r.expected_product_id].name if r.expected_product_id in by_id else "Unresolved",
+                           Variants=str(by_id[r.expected_product_id].attributes) if r.expected_product_id in by_id else "",
+                           State="Confirmed" if r.expected_product_id in by_id and by_id[r.expected_product_id].confirmed else "Suggested / unresolved")
+                      for i, r in enumerate(regions, 1)], hide_index=True, use_container_width=True)
+        with st.expander("Product crop thumbnails"):
+            with Image.open(BytesIO(image_bytes)) as image:
+                crops, captions = [], []
+                for i, region in enumerate(regions, 1):
+                    if region.bbox:
+                        x, y, w, h = region.bbox
+                        crop = image.crop((x, y, x+w, y+h))
+                        crop.thumbnail((160, 160))
+                        crops.append(crop)
+                        captions.append(f"{i}. {region.label}")
+                if crops:
+                    st.image(crops, caption=captions, width=120)
+    if generated is not None and baseline.status == "draft":
+        st.caption("Accepting saves a draft for product and coverage review. It does not approve the map.")
+        st.info("Accept this generated draft before editing its products below. Until acceptance, the product review controls refer to the saved map.")
+        if st.button("Accept Generated Map as Draft", disabled=generated.baseline_revision != baseline.revision, key=f"accept_map_{context}"):
+            try:
+                accept_mapping_draft(storage, baseline, generated)
+            except (OSError, ValueError) as exc:
+                st.error(str(exc))
+            else:
+                st.session_state.pop(draft_key, None)
+                st.rerun()
+        if st.button("Discard Unsaved Generated Map", key=f"discard_map_{context}"):
+            st.session_state.pop(draft_key, None)
+            st.rerun()
+    if baseline.status == "draft" and generated is None:
+        if st.checkbox("Open visual correction editor", key=f"open_visual_{context}"):
+            from .visual_editor import render_visual_editor
+            try:
+                saved = render_visual_editor(storage, baseline, side_id)
+            except (OSError, ValueError) as exc:
+                st.error(str(exc))
+            else:
+                if saved is not None:
+                    st.rerun()

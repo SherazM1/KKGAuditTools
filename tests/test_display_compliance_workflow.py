@@ -80,6 +80,8 @@ class _UI:
         self.image_calls: list[dict[str, object]] = []
         self.errors: list[str] = []
         self.warnings: list[str] = []
+        from types import SimpleNamespace
+        self.secrets = SimpleNamespace(to_dict=lambda: {})
 
     def button(self, label: str, **kwargs: object) -> bool:
         self.button_calls.append({"label": label, **kwargs})

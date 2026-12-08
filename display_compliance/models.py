@@ -58,6 +58,10 @@ class DisplaySide:
     display_polygon: tuple[tuple[int, int], ...] = ()
     sections: list[DisplaySection] = field(default_factory=list)
     regions: list[ProductRegion] = field(default_factory=list)
+    coverage_confirmed: bool = False
+    mapping_status: str = "unreviewed"
+    mapping_warnings: tuple[str, ...] = ()
+    mapping_provenance: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

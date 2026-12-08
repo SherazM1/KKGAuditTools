@@ -8,7 +8,7 @@ from PIL import Image
 from display_compliance.baseline import prepare_baseline, ReferenceUpload
 from display_compliance.models import ProductRegion
 from display_compliance.storage import LocalBaselineStorage, StaleBaselineRevisionError
-from display_compliance.lifecycle import recognize_products, save_product_review
+from display_compliance.lifecycle import recognize_products, save_product_review, confirm_coverage
 from display_compliance.recognition import RecognitionRequest, RecognitionResponse, RecognitionOutcome, MockRecognitionProvider
 
 @pytest.fixture
@@ -39,6 +39,9 @@ def test_complete_flow_and_stale_guards(draft):
     assert store.load_baseline(b.baseline_id).products[0].confirmed
     with pytest.raises(StaleBaselineRevisionError):
         store.approve(b.baseline_id, expected_revision=baseline.revision)
+    with pytest.raises(ValueError, match="coverage"):
+        store.approve(b.baseline_id, expected_revision=b.revision)
+    b = confirm_coverage(store, b, b.sides[0].side_id)
     approved = store.approve(b.baseline_id, expected_revision=b.revision)
     assert store.load_baseline(b.baseline_id) == approved
     with pytest.raises(ValueError):
@@ -131,6 +134,7 @@ def test_page_reopens_without_provider_calls(draft, monkeypatch):
     sid = b.sides[0].side_id
     b = save_product_review(store, b, sid, "peg-1", "Actual battery", {}, False)
     b = save_product_review(store, b, sid, "peg-1", "Actual battery", {}, True)
+    b = confirm_coverage(store, b, b.sides[0].side_id)
     b = store.approve(b.baseline_id, expected_revision=b.revision)
     app.run()
     assert not app.exception
@@ -151,6 +155,8 @@ def test_multiside_required_and_manual_approval(tmp_path):
     with pytest.raises(ValueError):
         store.approve(b.baseline_id, expected_revision=b.revision)
     b = save_product_review(store, b, b.sides[1].side_id, "same-local-id", "Back product", {}, True)
+    for side in b.sides:
+        b = confirm_coverage(store, b, side.side_id)
     assert store.approve(b.baseline_id, expected_revision=b.revision).status == "approved"
 
 @pytest.mark.parametrize("changes", [dict(side_id=12), dict(reference="image"), dict(fingerprint="bad"), dict(positions=()), dict(positions=(ProductRegion("p", (0, 0, 0, 1)),))])

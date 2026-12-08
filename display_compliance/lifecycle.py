@@ -27,7 +27,27 @@ def invalidate_changed_reviews(current: DisplayBaseline, updated: DisplayBaselin
         if changed or geometry:
             product = replace(product, confirmed=False, recognition_key=None)
         products.append(product)
-    return replace(updated, products=products)
+    sides = []
+    for side in updated.sides:
+        previous = old_sides.get(side.side_id)
+        geometry = lambda s: [(r.region_id, r.bbox, r.polygon, r.required_occupied, r.expected_product_id) for r in s.regions]
+        identity_changed = any(
+            p.reference_side_id == side.side_id and p.product_id in old_products
+            and (p.name != old_products[p.product_id].name or p.attributes != old_products[p.product_id].attributes)
+            for p in updated.products
+        )
+        if previous and (geometry(previous) != geometry(side) or identity_changed):
+            provenance = dict(side.mapping_provenance)
+            # A newly accepted generated map carries its own key. Existing keys
+            # become stale on manual edits; never reuse them for a different map.
+            new_generation = bool(provenance.get("attempt_id")) and provenance.get("attempt_id") != previous.mapping_provenance.get("attempt_id")
+            if not new_generation:
+                provenance.pop("reuse_key", None)
+            side = replace(side, coverage_confirmed=False,
+                           mapping_status=side.mapping_status if new_generation else "unreviewed",
+                           mapping_provenance=provenance)
+        sides.append(side)
+    return replace(updated, products=products, sides=sides)
 
 
 def validate_approval(baseline: DisplayBaseline) -> None:
@@ -35,6 +55,8 @@ def validate_approval(baseline: DisplayBaseline) -> None:
         raise ValueError("Approval requires at least one side.")
     products = {p.product_id: p for p in baseline.products}
     for side in baseline.sides:
+        if not side.coverage_confirmed or side.mapping_status != "human_reviewed":
+            raise ValueError("Confirm complete front-facing lane coverage on every side before approval.")
         if not side.regions:
             raise ValueError("Every side needs a valid position.")
         for region in side.regions:
@@ -127,4 +149,20 @@ def save_product_review(storage: LocalBaselineStorage, baseline: DisplayBaseline
     changed = old and (old.name != name.strip() or old.attributes != attributes or old.source == "mock")
     product = ProductIdentity(pid, name.strip(), attributes, "manual", confirmed and not changed, side_id, position_id, None if changed else (old.recognition_key if old else None))
     updated = replace(baseline, products=[p for p in baseline.products if p.product_id != pid]+[product], sides=[replace(s, regions=[replace(r, expected_product_id=pid) if r.region_id == position_id else r for r in s.regions]) if s.side_id == side_id else s for s in baseline.sides], revision=baseline.revision+1)
+    return storage.save_draft_update(updated, expected_revision=baseline.revision)
+
+
+def confirm_coverage(storage: LocalBaselineStorage, baseline: DisplayBaseline, side_id: str) -> DisplayBaseline:
+    """Explicit human attestation; provider completeness never confirms coverage."""
+    side = next(s for s in baseline.sides if s.side_id == side_id)
+    if not side.regions:
+        raise ValueError("An empty map cannot have complete coverage.")
+    products = {p.product_id: p for p in baseline.products}
+    if any(not products.get(r.expected_product_id) or not products[r.expected_product_id].confirmed
+           or products[r.expected_product_id].unresolved for r in side.regions if r.required_occupied):
+        raise ValueError("Resolve and confirm required products before confirming coverage.")
+    updated = replace(baseline, revision=baseline.revision + 1, sides=[
+        replace(s, coverage_confirmed=True, mapping_status="human_reviewed") if s.side_id == side_id else s
+        for s in baseline.sides
+    ])
     return storage.save_draft_update(updated, expected_revision=baseline.revision)

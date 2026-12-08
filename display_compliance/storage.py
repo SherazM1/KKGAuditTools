@@ -268,6 +268,14 @@ def validate_baseline(baseline: DisplayBaseline) -> None:
     for side in baseline.sides:
         if not isinstance(side, DisplaySide):
             raise BaselineValidationError("Display side has an invalid model.")
+        if type(side.coverage_confirmed) is not bool:
+            raise BaselineValidationError("Coverage confirmation must be a boolean.")
+        if type(side.mapping_status) is not str or side.mapping_status not in {"unreviewed", "proposed", "incomplete", "human_reviewed"}:
+            raise BaselineValidationError("Invalid mapping coverage status.")
+        if not isinstance(side.mapping_warnings, (tuple, list)) or any(type(w) is not str for w in side.mapping_warnings):
+            raise BaselineValidationError("Mapping warnings must be strings.")
+        if not isinstance(side.mapping_provenance, dict):
+            raise BaselineValidationError("Mapping provenance must be an object.")
         if type(side.side_id) is not str or not side.side_id.strip():
             raise BaselineValidationError("Every display side requires a nonempty ID.")
         if side.side_id in side_ids:
@@ -913,6 +921,10 @@ def _section_from_dict(value: object) -> DisplaySection:
 def _side_from_dict(value: object) -> DisplaySide:
     side = _object(value, "Display side")
     return DisplaySide(
+        coverage_confirmed=side.get("coverage_confirmed", False),
+        mapping_status=_string(side.get("mapping_status", "unreviewed"), "Mapping status"),
+        mapping_warnings=tuple(_sequence(side.get("mapping_warnings", []), "Mapping warnings")),
+        mapping_provenance=_object(side.get("mapping_provenance", {}), "Mapping provenance"),
         side_id=_string(side.get("side_id", ""), "Display side ID"),
         name=_string(side.get("name", ""), "Display side name"),
         reference_filename=_string(
