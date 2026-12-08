@@ -13,7 +13,7 @@ from .baseline import (
     prepare_baseline,
     prepare_reference_image
 )
-from .models import DisplayBaseline, MatchingRequirements, ProductRegion
+from .models import DisplayBaseline, ProductRegion
 from .proposal_backends import (
     RegionProposalBackendUnavailable,
 )
@@ -561,13 +561,9 @@ def _render_candidate_detection(
                         analyze_learned_candidate_regions,
                     )
 
-                    result = analyze_learned_candidate_regions(
-                        image_bytes=image_bytes
-                    )
+                    result = _proposal_attempt(storage, baseline, side, "sam2-local", lambda: analyze_learned_candidate_regions(image_bytes=image_bytes))
                 else:
-                    result = analyze_candidate_regions(
-                        image_bytes=image_bytes
-                    )
+                    result = _proposal_attempt(storage, baseline, side, "classical-cv", lambda: analyze_candidate_regions(image_bytes=image_bytes))
 
                 candidates = [
                     replace(region, region_id=uuid4().hex)
@@ -637,30 +633,18 @@ def _render_candidate_detection(
             and product.reference_side_id == side_id
         }
 
-        # Protect linked products and their reference crops until
-        # product-link review is implemented.
-        mapping_has_links = any(
-            region.expected_product_id is not None
-            for region in saved_regions
-        ) or bool(protected_region_ids)
+        changed_regions = _render_mapping_editor(
+            regions=displayed_regions,
+            image_width=image_width,
+            image_height=image_height,
+            editor_key=draft_key,
+            protected_region_ids=protected_region_ids,
+        )
+        if changed_regions is not None:
+            draft["regions"] = changed_regions
+            st.session_state[draft_key] = draft
+            st.rerun()
 
-        if mapping_has_links:
-            st.warning(
-                "Editing is disabled for product-linked mappings until "
-                "product-link review is implemented."
-            )
-        else:
-            changed_regions = _render_mapping_editor(
-                regions=displayed_regions,
-                image_width=image_width,
-                image_height=image_height,
-                editor_key=draft_key,
-                protected_region_ids=protected_region_ids,
-            )
-            if changed_regions is not None:
-                draft["regions"] = changed_regions
-                st.session_state[draft_key] = draft
-                st.rerun()
 
         st.metric("Unsaved Draft Positions", len(displayed_regions))
 
@@ -681,25 +665,6 @@ def _render_candidate_detection(
             "still need review; this does not approve the baseline."
         )
 
-        has_product_links = any(
-            region.expected_product_id is not None
-            for region in saved_regions
-        ) or any(
-            product.reference_region_id is not None
-            and (
-                product.reference_side_id == side_id
-                if side_id is not None
-                else product.reference_side_id is None
-            )
-            for product in baseline.products
-        )
-
-        if has_product_links:
-            st.warning(
-                "This mapping has product links. Replacement is disabled until "
-                "the mapping editor can preserve or explicitly remove them."
-            )
-
         if not displayed_regions:
             st.warning(
                 "This draft has no positions. Add a position or a grid before saving."
@@ -708,7 +673,7 @@ def _render_candidate_detection(
         if st.button(
             "Save Draft Mapping",
             key=f"display_compliance_save_mapping_{context}",
-            disabled=not displayed_regions or has_product_links,
+            disabled=not displayed_regions,
         ):
             try:
                 current = storage.load_baseline(baseline.baseline_id)
@@ -792,7 +757,7 @@ def render_display_compliance_view() -> None:
     st.title("Display Compliance")
     st.caption(
         "Set up correct reference photos and draft product positions. "
-        "Product recognition and inspection checking are not enabled yet."
+        "Review actual products using mock suggestions, then approve the baseline."
     )
 
     st.subheader("Create Display Baseline")
@@ -805,28 +770,6 @@ def render_display_compliance_view() -> None:
         options=["gift_cards", "batteries", "candy", "mixed", "other"],
         format_func=lambda value: value.replace("_", " ").title(),
         key="display_compliance_category",
-    )
-
-    attribute_defaults = {
-        "gift_cards": ["retailer"],
-        "batteries": ["brand", "battery_type", "pack_count"],
-        "candy": ["brand", "product", "flavor", "package_size"],
-        "mixed": [],
-        "other": [],
-    }
-    attributes_text = st.text_input(
-        "Attributes That Must Match",
-        value=", ".join(attribute_defaults[category]),
-        help=(
-            "Comma-separated requirements. For example: retailer, denomination. "
-            "These are saved instructions; enforcement is not implemented yet."
-        ),
-        key=f"display_compliance_attributes_{category}",
-    )
-    requirement_notes = st.text_area(
-        "Placement Rules / Acceptable Variations",
-        help="For example: seasonal artwork variations are acceptable.",
-        key="display_compliance_requirement_notes",
     )
 
     side_mode = st.radio(
@@ -901,21 +844,10 @@ def render_display_compliance_view() -> None:
         key="display_compliance_create_baseline",
     ):
         try:
-            required_attributes = tuple(
-                dict.fromkeys(
-                    value.strip().lower()
-                    for value in attributes_text.split(",")
-                    if value.strip()
-                )
-            )
             prepared = prepare_baseline(
                 name=baseline_name,
                 uploads=uploads,
                 category=category,
-                matching_requirements=MatchingRequirements(
-                    required_attributes=required_attributes,
-                    notes=requirement_notes.strip(),
-                ),
             )
             storage.save_prepared_baseline(
                 prepared.baseline,
@@ -1006,6 +938,7 @@ def render_display_compliance_view() -> None:
             baseline=baseline,
             side_id=selected_side_id,
         )
+        _render_product_review(storage, baseline, selected_side_id)
     else:
         st.info(
             "Legacy single-reference baseline. Existing image and regions "
@@ -1021,3 +954,76 @@ def render_display_compliance_view() -> None:
 def render() -> None:
     """Render Display Compliance inside the KKG Auditing hub."""
     render_display_compliance_view()
+
+def _proposal_attempt(storage, baseline, side, provider, work):
+    from .lifecycle import run_attempt
+    if side is None:  # Legacy references remain supported.
+        return work()
+    from .segmentation import RegionDetectionConfig
+    config = asdict(RegionDetectionConfig()) if provider == "classical-cv" else {"configuration": "existing_local_sam2_defaults", "resolved_model": "see provider_diagnostics"}
+    return run_attempt(storage, baseline, side, "local_position_proposal", provider, "1", config, work)
+
+
+def _render_product_review(storage, baseline, side_id):
+    import json
+    import csv
+    from io import BytesIO, StringIO
+    from PIL import Image
+    from .lifecycle import recognize_products, save_product_review
+    side = next(s for s in baseline.sides if s.side_id == side_id)
+    context = f"{baseline.baseline_id}_{baseline.revision}_{side_id}"
+    st.subheader("Product Review")
+    st.caption("MOCK suggestions do not recognize the photo. Enter actual products and variants. Save corrections, then confirm the saved identity.")
+    readonly = baseline.status != "draft"
+    if side.regions:
+        if not readonly:
+            regenerate = st.checkbox("Explicitly replace saved product review with new mock results", key=f"regen_{context}")
+            if st.button("Regenerate Mock Products" if regenerate else "Run / Reuse Mock Products", key=f"recognize_{context}"):
+                try:
+                    recognize_products(storage, baseline, side_id, regenerate=regenerate)
+                except (OSError, ValueError) as exc:
+                    st.error(str(exc))
+                else:
+                    st.rerun()
+        labels = {r.region_id: f"{i}. {r.label or 'Position'} [{r.region_id}]" for i, r in enumerate(side.regions, 1)}
+        selected = st.selectbox("Review Position", list(labels), format_func=lambda x: labels[x], key=f"review_{context}")
+        region = next(r for r in side.regions if r.region_id == selected)
+        image = Image.open(BytesIO(storage.load_side_reference_image_bytes(baseline, side_id)))
+        if region.bbox:
+            x, y, w, h = region.bbox
+            st.image(image.crop((x, y, x+w, y+h)), caption=labels[selected])
+        product = next((p for p in baseline.products if p.product_id == region.expected_product_id), None)
+        st.write("Confirmed" if product and product.confirmed else "Unresolved / unconfirmed")
+        if product and product.source == "mock":
+            st.warning("MOCK placeholder  -  no real image recognition was performed.")
+        name = st.text_input("Expected Product", value=product.name if product else "", disabled=readonly, key=f"name_{context}_{selected}")
+        variants = st.text_area("Variant Details (JSON object)", value=json.dumps(product.attributes if product else {}), disabled=readonly, key=f"variants_{context}_{selected}")
+        confirm = st.checkbox("I confirm this saved actual product and its crop", value=bool(product and product.confirmed), disabled=readonly, key=f"confirm_{context}_{selected}")
+        if not readonly and st.button("Save Product Review", key=f"save_review_{context}_{selected}"):
+            try:
+                attrs = json.loads(variants)
+                if not isinstance(attrs, dict) or any(type(k) is not str or type(v) is not str for k, v in attrs.items()):
+                    raise ValueError("Variants must map names to string values.")
+                save_product_review(storage, baseline, side_id, selected, name, attrs, confirm)
+            except (OSError, ValueError) as exc:
+                st.error(str(exc))
+            else:
+                st.rerun()
+    if not readonly and st.button("Approve Baseline", key=f"approve_{context}"):
+        try:
+            storage.approve(baseline.baseline_id, expected_revision=baseline.revision)
+        except (OSError, ValueError) as exc:
+            st.error(str(exc))
+        else:
+            st.rerun()
+    with st.expander("Baseline Setup Diagnostics"):
+        records = storage.load_attempts(baseline.baseline_id)
+        st.caption("One-time setup operations. Mock/local API cost is zero by definition; usage is unknown. No recurring inspection cost projection.")
+        if records:
+            st.dataframe([{k: r[k] for k in ("attempt_id", "operation", "side_id", "success", "duration_seconds", "reused")} for r in records], hide_index=True)
+            st.download_button("Download Diagnostics JSON", json.dumps(records, indent=2), file_name="baseline_attempts.json", mime="application/json")
+            output = StringIO()
+            writer = csv.DictWriter(output, fieldnames=sorted({k for r in records for k in r}))
+            writer.writeheader()
+            writer.writerows([{k: json.dumps(v) if isinstance(v, (dict, list)) else v for k, v in r.items()} for r in records])
+            st.download_button("Download Diagnostics CSV", output.getvalue(), file_name="baseline_attempts.csv", mime="text/csv")

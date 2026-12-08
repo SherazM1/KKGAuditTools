@@ -16,10 +16,12 @@ class ProductIdentity:
     product_id: str
     name: str = ""
     attributes: dict[str, str] = field(default_factory=dict)
-    source: str = "manual" # manual or ai
+    source: str = "manual" # manual, ai, or explicitly mocked
     confirmed: bool = False
     reference_side_id: str | None = None
     reference_region_id: str | None = None
+    recognition_key: str | None = None
+    unresolved: bool = False
 
 
 @dataclass(frozen=True)
@@ -60,7 +62,7 @@ class DisplaySide:
 
 @dataclass(frozen=True)
 class DisplayBaseline:
-    """Display reference configuration; approval is in a next step."""
+    """Display reference configuration and its guarded lifecycle status."""
 
     baseline_id: str
     name: str

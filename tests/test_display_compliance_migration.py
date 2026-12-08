@@ -44,7 +44,10 @@ def test_hub_module_navigation_and_invalid_route(monkeypatch, tmp_path):
     from display_compliance import page
 
     monkeypatch.setattr(page, "LocalBaselineStorage", lambda: LocalBaselineStorage(tmp_path))
-    app = AppTest.from_file(str(PROJECT_ROOT / "app.py")).run()
+    app = AppTest.from_file(str(PROJECT_ROOT / "app.py"))
+    app.secrets["APP_ACCESS_CODE"] = "test-only-access"
+    app.session_state["access_granted"] = True
+    app.run()
     assert not app.exception
     assert app.session_state["hub_route"] == "home"
     for route in ("shelf_audit", "display_compliance", "shelf_audit"):
@@ -54,7 +57,7 @@ def test_hub_module_navigation_and_invalid_route(monkeypatch, tmp_path):
         if route == "display_compliance":
             assert app.text_input(key="display_compliance_baseline_name") is not None
         else:
-            assert app.radio(key="shelf_audit_mode") is not None
+            assert app.radio(key="shelf_audit_image_source") is not None
         app.button(key="hub_home").click().run()
         assert not app.exception
         assert app.session_state["hub_route"] == "home"

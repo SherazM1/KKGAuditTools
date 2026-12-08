@@ -407,8 +407,13 @@ def validate_baseline(baseline: DisplayBaseline) -> None:
         if type(product.source) is not str or product.source not in {
             "manual",
             "ai",
+            "mock",
         }:
             raise BaselineValidationError("Product source must be 'manual' or 'ai'.")
+        if type(product.unresolved) is not bool:
+            raise BaselineValidationError("Product unresolved must be a boolean.")
+        if product.recognition_key is not None and (type(product.recognition_key) is not str or not re.fullmatch(r"[a-f0-9]{64}", product.recognition_key)):
+            raise BaselineValidationError("Recognition key must be a SHA256 digest.")
         if type(product.confirmed) is not bool:
             raise BaselineValidationError("Product confirmed must be a boolean.")
         if product.confirmed and not product.name.strip():
@@ -657,6 +662,8 @@ class LocalBaselineStorage:
                     "Updated baseline revision must be exactly one greater "
                     "than the current revision."
                 )
+            from .lifecycle import invalidate_changed_reviews
+            updated = invalidate_changed_reviews(current, updated)
             validate_baseline(updated)
             if updated.baseline_id != current.baseline_id:
                 raise ValueError("Baseline ID cannot change in a draft update.")
@@ -665,6 +672,34 @@ class LocalBaselineStorage:
             self._validate_immutable_references(current, updated)
             _write_baseline_metadata(metadata_path, updated)
             return updated
+
+    def approve(self, baseline_id: str, *, expected_revision: int) -> DisplayBaseline:
+        """Explicit approval under the same lock as draft updates."""
+        from dataclasses import replace
+        from .lifecycle import validate_approval
+        directory = _baseline_directory(self.root, baseline_id)
+        with _baseline_lock(self.root, baseline_id):
+            current = self.load_baseline(baseline_id)
+            if current.revision != expected_revision:
+                raise StaleBaselineRevisionError("Reload before approving a stale revision.")
+            if current.status != "draft":
+                raise ValueError("Only a draft can be approved.")
+            validate_approval(current)
+            approved = replace(current, status="approved", revision=current.revision + 1)
+            validate_baseline(approved)
+            _write_baseline_metadata(directory / "baseline.json", approved)
+            return approved
+
+    def record_attempt(self, baseline_id: str, record: dict) -> None:
+        directory = _baseline_directory(self.root, baseline_id)
+        with _baseline_lock(self.root, baseline_id):
+            self.load_baseline(baseline_id)
+            path = _baseline_directory(directory / "attempts", record["attempt_id"]) / "attempt.json"
+            _atomic_write_bytes(path, json.dumps(record, allow_nan=False, indent=2).encode())
+
+    def load_attempts(self, baseline_id: str) -> list[dict]:
+        directory = _baseline_directory(self.root, baseline_id)
+        return [json.loads(path.read_text()) for path in sorted(directory.glob("attempts/*/attempt.json"))]
 
     @staticmethod
     def _validate_immutable_references(
@@ -927,6 +962,8 @@ def _product_from_dict(value: object) -> ProductIdentity:
             product.get("reference_side_id"),
             "Product reference side ID",
         ),
+        recognition_key=_optional_string(product.get("recognition_key"), "Recognition key"),
+        unresolved=product.get("unresolved", False),
         reference_region_id=_optional_string(
             product.get("reference_region_id"),
             "Product reference position ID",
