@@ -972,8 +972,10 @@ def _render_product_review(storage, baseline, side_id):
     from io import BytesIO, StringIO
     from PIL import Image
     from .lifecycle import recognize_products, save_product_review
+    from .bulk_review import product_review_state
     side = next(s for s in baseline.sides if s.side_id == side_id)
     context = f"{baseline.baseline_id}_{baseline.revision}_{side_id}"
+    workspace = _review_workspace(context)
     st.subheader("Product Review")
     st.caption("Generated names and coordinates are suggestions. Inspect each crop and visible variants; save corrections, then confirm the saved identity.")
     readonly = baseline.status != "draft"
@@ -996,22 +998,28 @@ def _render_product_review(storage, baseline, side_id):
             x, y, w, h = region.bbox
             st.image(image.crop((x, y, x+w, y+h)), caption=labels[selected])
         product = next((p for p in baseline.products if p.product_id == region.expected_product_id), None)
-        st.write("Confirmed" if product and product.confirmed else "Unresolved / unconfirmed")
+        st.write(product_review_state(product))
         if product and product.source == "mock":
             st.warning("MOCK placeholder  -  no real image recognition was performed.")
-        name = st.text_input("Expected Product", value=product.name if product else "", disabled=readonly, key=f"name_{context}_{selected}")
-        variants = st.text_area("Variant Details (JSON object)", value=json.dumps(product.attributes if product else {}), disabled=readonly, key=f"variants_{context}_{selected}")
+        pending = workspace["pending"].get(selected, {})
+        name = st.text_input("Expected Product", value=pending.get("name", product.name if product else ""), disabled=readonly, key=f"name_{context}_{selected}")
+        variants = st.text_area("Variant Details (JSON object)", value=pending.get("variants", json.dumps(product.attributes if product else {})), disabled=readonly, key=f"variants_{context}_{selected}")
+        if not readonly:
+            workspace["pending"][selected] = dict(name=name, variants=variants)
         confirm = st.checkbox("I confirm this saved actual product and its crop", value=bool(product and product.confirmed), disabled=readonly, key=f"confirm_{context}_{selected}")
         if not readonly and st.button("Save Product Review", key=f"save_review_{context}_{selected}"):
             try:
                 attrs = json.loads(variants)
                 if not isinstance(attrs, dict) or any(type(k) is not str or type(v) is not str for k, v in attrs.items()):
                     raise ValueError("Variants must map names to string values.")
-                save_product_review(storage, baseline, side_id, selected, name, attrs, confirm)
+                updated = save_product_review(storage, baseline, side_id, selected, name, attrs, confirm)
             except (OSError, ValueError) as exc:
                 st.error(str(exc))
             else:
+                _carry_review_edits(workspace, updated, side_id, [selected])
                 st.rerun()
+        if not readonly:
+            _render_bulk_review(storage, baseline, side_id, context, labels, workspace)
     if not readonly:
         from .lifecycle import confirm_coverage
         st.subheader("Review Mapping Coverage")
@@ -1045,12 +1053,89 @@ def _render_product_review(storage, baseline, side_id):
             st.download_button("Download Diagnostics CSV", output.getvalue(), file_name="baseline_attempts.csv", mime="text/csv")
 
 
+def _review_workspace(context):
+    """Non-widget edit buffer survives position switches, never scope/revision changes."""
+    key = "display_compliance_review_workspace"
+    workspace = st.session_state.get(key)
+    if workspace is None or workspace["context"] != context:
+        if workspace is not None:
+            old = workspace["context"]
+            for widget_key in list(st.session_state):
+                if any(widget_key.startswith(f"{prefix}_{old}") for prefix in ("name", "variants", "confirm", "bulk_select", "bulk_ack")):
+                    st.session_state.pop(widget_key, None)
+        carry = workspace.get("carry", {}) if workspace else {}
+        workspace = dict(context=context, pending=carry.get("pending", {}) if carry.get("context") == context else {}, signature=None)
+        st.session_state[key] = workspace
+    return workspace
+
+
+def _carry_review_edits(workspace, updated, side_id, saved_ids):
+    workspace["carry"] = dict(context=f"{updated.baseline_id}_{updated.revision}_{side_id}",
+                              pending={rid: raw for rid, raw in workspace["pending"].items() if rid not in saved_ids})
+
+
+def _render_bulk_review(storage, baseline, side_id, context, labels, workspace):
+    import json
+    from .bulk_review import ReviewEdit, selected_issues, save_selected_reviews, confirm_selected_saved_products
+
+    st.subheader("Bulk Product Review")
+    st.caption("Edit products using Review Position above; pending edits are retained as you switch positions. Saving does not confirm products. Coverage and baseline approval remain separate.")
+    selection_key, ack_key = f"bulk_select_{context}", f"bulk_ack_{context}"
+    if st.button("Select All Positions", key=f"bulk_all_{context}"):
+        st.session_state[selection_key] = list(labels)
+    if st.button("Clear Selection", key=f"bulk_clear_{context}"):
+        st.session_state[selection_key] = []
+        st.session_state[ack_key] = False
+    selected = st.multiselect("Selected Product Positions", options=list(labels), default=[],
+                             format_func=lambda rid: labels[rid], key=selection_key)
+    st.caption(f"Selected positions: {len(selected)} of {len(labels)}")
+    side = next(s for s in baseline.sides if s.side_id == side_id)
+    products = {p.product_id: p for p in baseline.products}
+    regions = {r.region_id: r for r in side.regions}
+    edits, errors = {}, {}
+    for rid in selected:
+        product = products.get(regions[rid].expected_product_id)
+        raw = workspace["pending"].get(rid)
+        try:
+            edits[rid] = ReviewEdit(raw["name"], json.loads(raw["variants"])) if raw is not None else ReviewEdit(product.name if product else "", dict(product.attributes) if product else {})
+        except (ValueError, TypeError):
+            errors[rid] = "Invalid pending variant details; correct the JSON object before saving."
+    issues = selected_issues(baseline, side_id, selected, edits)
+    issues.update(errors)
+    if issues:
+        st.dataframe([{"Position": labels[rid], "Cannot confirm": reason} for rid, reason in issues.items()], hide_index=True)
+    signature = (tuple(selected), json.dumps({rid: workspace["pending"].get(rid) for rid in selected}, sort_keys=True))
+    if workspace["signature"] != signature:
+        st.session_state[ack_key] = False
+        workspace["signature"] = signature
+    acknowledged = st.checkbox("I reviewed the selected saved products, variants, and their crops", value=False,
+                               disabled=not selected or bool(issues), key=ack_key)
+    if st.button("Save Selected Reviews", disabled=not selected or bool(errors), key=f"bulk_save_{context}"):
+        try:
+            updated = save_selected_reviews(storage, baseline, side_id, selected, edits)
+        except (OSError, ValueError) as exc:
+            st.error(str(exc))
+        else:
+            _carry_review_edits(workspace, updated, side_id, selected)
+            st.rerun()
+    if st.button("Confirm Selected Saved Products", disabled=not selected or bool(issues) or not acknowledged,
+                 key=f"bulk_confirm_{context}"):
+        try:
+            updated = confirm_selected_saved_products(storage, baseline, side_id, selected, acknowledged=acknowledged, pending=edits)
+        except (OSError, ValueError) as exc:
+            st.error(str(exc))
+        else:
+            _carry_review_edits(workspace, updated, side_id, selected)
+            st.rerun()
+
+
 def _render_automatic_mapping(storage, baseline, side_id):
     """Primary automatic-first journey; only button actions execute providers."""
     from io import BytesIO
     from PIL import Image
     from .automatic_mapping import generate_placement_map, accept_mapping_draft
     from .vision_provider import MappingSettings, OpenAIAutomaticMappingProvider, MappingProviderFailure
+    from .bulk_review import product_review_state
 
     side = next(s for s in baseline.sides if s.side_id == side_id)
     context = f"{baseline.baseline_id}_{side_id}_{baseline.revision}"
@@ -1106,7 +1191,7 @@ def _render_automatic_mapping(storage, baseline, side_id):
         by_id = {p.product_id: p for p in products}
         st.dataframe([dict(Position=f"{i}. {r.label}", Product=by_id[r.expected_product_id].name if r.expected_product_id in by_id else "Unresolved",
                            Variants=str(by_id[r.expected_product_id].attributes) if r.expected_product_id in by_id else "",
-                           State="Confirmed" if r.expected_product_id in by_id and by_id[r.expected_product_id].confirmed else "Suggested / unresolved")
+                           State=product_review_state(by_id.get(r.expected_product_id)))
                       for i, r in enumerate(regions, 1)], hide_index=True, use_container_width=True)
         with st.expander("Product crop thumbnails"):
             with Image.open(BytesIO(image_bytes)) as image:

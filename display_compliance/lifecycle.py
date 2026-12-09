@@ -139,15 +139,24 @@ def recognize_products(storage: LocalBaselineStorage, baseline: DisplayBaseline,
     return run_attempt(storage, baseline, side, "mock_product_recognition", provider.provider_id, provider.version, getattr(provider, "configuration", {}), work, reused=reusable and not regenerate)
 
 
-def save_product_review(storage: LocalBaselineStorage, baseline: DisplayBaseline, side_id: str, position_id: str, name: str, attributes: dict[str, str], confirmed: bool) -> DisplayBaseline:
-    side = next(s for s in baseline.sides if s.side_id == side_id)
-    region = next(r for r in side.regions if r.region_id == position_id)
-    old = next((p for p in baseline.products if p.product_id == region.expected_product_id), None)
+def reviewed_product(old: ProductIdentity | None, side_id: str, position_id: str,
+                     name: str, attributes: dict[str, str], confirmed: bool) -> ProductIdentity:
+    """Shared individual/bulk correction rules; no persistence or confirmation inference."""
+    if type(name) is not str or not isinstance(attributes, dict) or any(type(k) is not str or type(v) is not str for k, v in attributes.items()):
+        raise ValueError("Product name and string-valued variant details are required.")
     if confirmed and (not name.strip() or name.startswith("MOCK")):
         raise ValueError("Enter an actual product before confirming.")
     pid = old.product_id if old else uuid4().hex
     changed = old and (old.name != name.strip() or old.attributes != attributes or old.source == "mock")
-    product = ProductIdentity(pid, name.strip(), attributes, "manual", confirmed and not changed, side_id, position_id, None if changed else (old.recognition_key if old else None))
+    return ProductIdentity(pid, name.strip(), dict(attributes), "manual", confirmed and not changed, side_id, position_id, None if changed else (old.recognition_key if old else None))
+
+
+def save_product_review(storage: LocalBaselineStorage, baseline: DisplayBaseline, side_id: str, position_id: str, name: str, attributes: dict[str, str], confirmed: bool) -> DisplayBaseline:
+    side = next(s for s in baseline.sides if s.side_id == side_id)
+    region = next(r for r in side.regions if r.region_id == position_id)
+    old = next((p for p in baseline.products if p.product_id == region.expected_product_id), None)
+    product = reviewed_product(old, side_id, position_id, name, attributes, confirmed)
+    pid = product.product_id
     updated = replace(baseline, products=[p for p in baseline.products if p.product_id != pid]+[product], sides=[replace(s, regions=[replace(r, expected_product_id=pid) if r.region_id == position_id else r for r in s.regions]) if s.side_id == side_id else s for s in baseline.sides], revision=baseline.revision+1)
     return storage.save_draft_update(updated, expected_revision=baseline.revision)
 
