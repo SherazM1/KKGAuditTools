@@ -4,10 +4,10 @@ import json
 import math
 from typing import Protocol
 
-PROMPT_VERSION = "side-structured-map-v2"
-SCHEMA_VERSION = "exceptions-v1"
-CHECKER_VERSION = "side-checker-v2"
-CONFIG_VERSION = "structured-map-inspection-v2"
+PROMPT_VERSION = "side-position-observations-v3"
+SCHEMA_VERSION = "position-observations-v2"
+CHECKER_VERSION = "observed-identity-checker-v3"
+CONFIG_VERSION = "observed-map-inspection-v3"
 REFERENCE_MODE = "structured_map_only"
 IMAGE_VERSION = "oriented-rgb-jpeg90-v1"
 MAX_POSITIONS = 160
@@ -88,6 +88,81 @@ class PositionException:
 
 
 @dataclass(frozen=True)
+class PositionObservation:
+    number: int
+    identity: str | None
+    variants: dict[str, str | None]
+    state: str  # observed, empty, unable_to_verify
+
+
+@dataclass(frozen=True)
+class ObservedComparison:
+    """Provider evidence only: no provider-authored match or checked-ID shortcut."""
+    correspondence: str
+    observations: tuple[PositionObservation, ...]
+    usage: dict = field(default_factory=dict)
+    request_id: str | None = None
+
+    @classmethod
+    def from_json(cls, text):
+        if type(text) is not str or len(text.encode()) > MAX_RESPONSE_BYTES:
+            raise ValueError("Missing or oversized position observations.")
+        def unique_object(pairs):
+            obj = {}
+            for key, value in pairs:
+                if key in obj:
+                    raise ValueError("Duplicate observation field.")
+                obj[key] = value
+            return obj
+        try:
+            data = json.loads(text, object_pairs_hook=unique_object)
+            if not isinstance(data, dict) or set(data) != {"correspondence", "observations"}:
+                raise ValueError("Per-position observed evidence is required; overall match assertions are unsupported.")
+            if not isinstance(data["observations"], list) or not 1 <= len(data["observations"]) <= MAX_POSITIONS:
+                raise ValueError("Explicit bounded observations are required.")
+            observations = []
+            for item in data["observations"]:
+                if not isinstance(item, dict) or set(item) != {"number", "identity", "variants", "state"}:
+                    raise ValueError("Malformed position observation.")
+                if not isinstance(item["variants"], list) or len(item["variants"]) > 20:
+                    raise ValueError("Malformed observed variants.")
+                variants = {}
+                for pair in item["variants"]:
+                    if not isinstance(pair, dict) or set(pair) != {"key", "value"} or type(pair["key"]) is not str or pair["key"] in variants:
+                        raise ValueError("Malformed or duplicate observed variant.")
+                    variants[pair["key"]] = pair["value"]
+                observations.append(PositionObservation(item["number"], item["identity"], variants, item["state"]))
+            return cls(data["correspondence"], tuple(observations))
+        except (TypeError, KeyError, json.JSONDecodeError, RecursionError) as exc:
+            raise ValueError("Malformed per-position observations.") from exc
+
+    def validate(self, positions):
+        if self.correspondence not in ("established", "uncertain", "unavailable"):
+            raise ValueError("Invalid observed correspondence.")
+        if not isinstance(self.observations, tuple) or len(self.observations) != len(positions):
+            raise ValueError("Every expected position needs exactly one observation.")
+        expected, seen = {p.number for p in positions}, set()
+        for observation in self.observations:
+            if not isinstance(observation, PositionObservation) or type(observation.number) is not int or observation.number not in expected or observation.number in seen:
+                raise ValueError("Unknown, missing, or duplicate position observation.")
+            seen.add(observation.number)
+            if observation.state not in ("observed", "empty", "unable_to_verify"):
+                raise ValueError("Invalid observed state.")
+            if observation.identity is not None and (type(observation.identity) is not str or len(observation.identity) > 240):
+                raise ValueError("Invalid observed identity.")
+            if not isinstance(observation.variants, dict) or len(observation.variants) > 20:
+                raise ValueError("Invalid observed variant evidence.")
+            if any(type(k) is not str or not k.strip() or len(k) > 80 or (v is not None and (type(v) is not str or len(v) > 160)) for k, v in observation.variants.items()):
+                raise ValueError("Invalid observed variant values.")
+            if observation.state == "observed" and (not observation.identity or not observation.identity.strip()):
+                raise ValueError("Observed products require a readable identity.")
+            if observation.state == "empty" and (observation.identity is not None or observation.variants):
+                raise ValueError("Empty positions cannot also contain observed product evidence.")
+        if len(json.dumps(asdict(self), allow_nan=False).encode()) > MAX_RESPONSE_BYTES:
+            raise ValueError("Position observations are too large.")
+
+
+@dataclass(frozen=True)
 class ComparisonResponse:
     outcome: str
     coverage: str
@@ -97,37 +172,7 @@ class ComparisonResponse:
     exceptions: tuple[PositionException, ...]
     usage: dict = field(default_factory=dict)
     request_id: str | None = None
-
-    @classmethod
-    def from_json(cls, text):
-        if type(text) is not str or len(text.encode()) > MAX_RESPONSE_BYTES:
-            raise ValueError("Missing or oversized inspection response.")
-        def unique_object(pairs):
-            obj = {}
-            for key, value in pairs:
-                if key in obj:
-                    raise ValueError("Duplicate response field.")
-                obj[key] = value
-            return obj
-        try:
-            d = json.loads(text, object_pairs_hook=unique_object)
-            if not isinstance(d, dict) or set(d) != {"outcome", "coverage", "correspondence", "checked", "unresolved", "exceptions"}:
-                raise ValueError("Incomplete inspection envelope.")
-            if not isinstance(d["exceptions"], list) or len(d["exceptions"]) > MAX_POSITIONS:
-                raise ValueError("Invalid exception list.")
-            exceptions = []
-            for e in d["exceptions"]:
-                if not isinstance(e, dict) or set(e) != {"position_id", "kind", "observed"}:
-                    raise ValueError("Malformed inspection exception.")
-                exceptions.append(PositionException(**e))
-            for key in ("checked", "unresolved"):
-                if not isinstance(d[key], list) or len(d[key]) > MAX_POSITIONS:
-                    raise ValueError("Explicit position accounting is required.")
-                d[key] = tuple(d[key])
-            d["exceptions"] = tuple(exceptions)
-            return cls(**d)
-        except (TypeError, KeyError, json.JSONDecodeError, RecursionError) as exc:
-            raise ValueError("Malformed inspection response.") from exc
+    observations: tuple[PositionObservation, ...] = ()  # Persisted provider evidence, never inferred from expectations.
 
     def validate(self, expected_ids):
         if self.outcome not in ("match", "mismatch", "needs_review") or self.coverage not in ("complete", "incomplete", "uncertain") or self.correspondence not in ("established", "uncertain", "unavailable"):
@@ -164,4 +209,4 @@ class ComparisonResponse:
 class ComparisonProvider(Protocol):
     provider_id: str
     execution_kind: str
-    def compare(self, request: ComparisonRequest) -> ComparisonResponse: ...
+    def compare(self, request: ComparisonRequest) -> ObservedComparison: ...

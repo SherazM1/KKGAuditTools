@@ -137,5 +137,14 @@ def _render_batch(store, batch_id, settings):
     with st.expander("Recurring Inspection Diagnostics"):
         json_text, csv_text = export_diagnostics(batch)
         st.json(dict(batch_id=batch_id, totals=summary, pricing_version=batch["pricing_version"], configuration=batch["configuration"]))
+        evidence_rows = []
+        for item in batch["items"]:
+            evidence = item.get("response") or item.get("observed_evidence") or {}
+            for observed in evidence.get("observations", []):
+                if isinstance(observed, dict):
+                    evidence_rows.append(dict(Upload=item["index"], Filename=item["filename"], Position=str(observed.get("number")),
+                                              Observed=str(observed.get("identity") or ""), Variants=str(observed.get("variants")), State=str(observed.get("state"))))
+        if evidence_rows:
+            st.dataframe(evidence_rows, hide_index=True)
         st.download_button("Download Inspection JSON", json_text, file_name=f"inspection_{batch_id}.json", mime="application/json", key=f"inspection_json_{batch_id}")
         st.download_button("Download Inspection CSV", csv_text, file_name=f"inspection_{batch_id}.csv", mime="text/csv", key=f"inspection_csv_{batch_id}")

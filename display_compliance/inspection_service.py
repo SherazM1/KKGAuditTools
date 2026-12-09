@@ -19,11 +19,12 @@ from PIL import Image
 from .baseline import prepare_reference_image
 from .comparison import inspect_image
 from .inspection_models import (
-    PreparedInspectionImage, ExpectedPosition, ComparisonRequest, ComparisonResponse, PositionException,
+    PreparedInspectionImage, ExpectedPosition, ComparisonRequest, ComparisonResponse, PositionException, PositionObservation, ObservedComparison,
     CHECKER_VERSION, IMAGE_VERSION, PROMPT_VERSION, SCHEMA_VERSION, MAX_POSITIONS, REFERENCE_MODE,
 )
 from .inspection_provider import request_allowance, estimated_cost, PRICING_VERSION
 from .storage import validate_baseline, _atomic_write_bytes
+from .inspection_evidence import compare_observations, layout_context
 
 MAX_BATCH_BYTES = 80*1024*1024
 MAX_BATCH_PIXELS = 48_000_000
@@ -80,15 +81,20 @@ def inspection_key(request, provider):
 
 def validated_cached(store, key, positions):
     cached = store.cached(key)
-    if not isinstance(cached, dict) or cached.get("cache_key") != key or cached.get("reference_mode") != REFERENCE_MODE:
+    if not isinstance(cached, dict) or cached.get("cache_key") != key or cached.get("reference_mode") != REFERENCE_MODE or cached.get("schema_version") != SCHEMA_VERSION or cached.get("checker_version") != CHECKER_VERSION:
         return None
     try:
         response = cached["response"]
         parsed = ComparisonResponse(response["outcome"], response["coverage"], response["correspondence"],
                                     tuple(response["checked"]), tuple(response["unresolved"]),
-                                    tuple(PositionException(**e) for e in response["exceptions"]))
+                                    tuple(PositionException(**e) for e in response["exceptions"]),
+                                    observations=tuple(PositionObservation(**o) for o in response["observations"]))
+        # An old all-IDs-checked assertion is not usable evidence, even if a
+        # cache envelope is misplaced under a current key.
+        ObservedComparison(parsed.correspondence, parsed.observations).validate(positions)
         status = parsed.validate({p.position_id for p in positions})
-        if cached["status"] != status:
+        recomputed = compare_observations(positions, ObservedComparison(parsed.correspondence, parsed.observations))
+        if cached["status"] != status or any(getattr(parsed, key) != getattr(recomputed, key) for key in ("outcome", "coverage", "checked", "unresolved", "exceptions")):
             return None
         return cached
     except (KeyError, ValueError, TypeError):
@@ -167,6 +173,7 @@ def create_batch(store, plan, settings, provider):
                  image_version=IMAGE_VERSION, pricing_version=PRICING_VERSION,
                  budget_microusd=settings.budget_microusd, projected_microusd=plan.projected_microusd,
                  expected_positions=[asdict(p) for p in plan.positions], status="ready", stop_requested=False, items=items)
+    batch["layout"] = layout_context(plan.positions)
     with store.lock(bid):
         store.directory(bid).mkdir(parents=True, exist_ok=False)
         for entry, request in zip(plan.uploads, plan.requests):
@@ -279,6 +286,8 @@ def process_next(store, batch_id, settings, provider):
         if category not in ("validation", "processing_failure", "timeout", "authentication", "rate_limit", "provider_failure", "invalid_response", "incomplete_or_refused"):
             category = "provider_failure"
         result.update(status="error", error_category=category)
+        if hasattr(exc, "observed_evidence"):
+            result["observed_evidence"] = exc.observed_evidence
         if hasattr(exc, "usage"):
             result["usage"] = exc.usage
         request_id = getattr(exc, "request_id", None)
@@ -300,6 +309,7 @@ def process_next(store, batch_id, settings, provider):
                                          mock=provider.execution_kind == "mock")
     if result["response"] is not None and result["status"] in ("match", "mismatch", "needs_review") and not result["reused"]:
         store.cache(item["cache_key"], dict(cache_key=item["cache_key"], reference_mode=REFERENCE_MODE,
+                    schema_version=SCHEMA_VERSION, checker_version=CHECKER_VERSION,
                     status=result["status"], response=result["response"],
                     attempt_id=attempt_id, cost_provenance=dict(estimated_cost_microusd=result["estimated_cost_microusd"],
                         usage=result["usage"], pricing_version=PRICING_VERSION, execution_kind=provider.execution_kind,

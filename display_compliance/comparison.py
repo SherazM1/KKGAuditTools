@@ -1,20 +1,28 @@
 """Side-photo comparison: reference boxes are never applied to production pixels."""
 
 from __future__ import annotations
+from dataclasses import asdict
+import json
 
-from .inspection_models import ComparisonRequest, ComparisonProvider, ComparisonResponse
+from .inspection_models import ComparisonRequest, ComparisonProvider, ComparisonResponse, ObservedComparison, MAX_RESPONSE_BYTES
+from .inspection_evidence import compare_observations
 
 
 def inspect_image(*, request: ComparisonRequest, provider: ComparisonProvider) -> ComparisonResponse:
     request.validate_layout()
     result = provider.compare(request)
-    if not isinstance(result, ComparisonResponse):
-        raise ValueError("Invalid comparison provider response.")
+    if not isinstance(result, ObservedComparison):
+        raise ValueError("Per-position observed evidence is required; unsupported overall match assertion.")
     try:
-        result.validate({p.position_id for p in request.positions})
+        return compare_observations(request.positions, result)
     except ValueError as exc:
         exc.usage = result.usage
         exc.request_id = result.request_id
+        try:
+            evidence = asdict(result)
+            if len(json.dumps(evidence, allow_nan=False).encode()) <= MAX_RESPONSE_BYTES:
+                exc.observed_evidence = evidence
+        except (TypeError, ValueError, RecursionError):
+            pass
         raise
-    return result
 
