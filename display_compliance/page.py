@@ -941,6 +941,9 @@ def render_display_compliance_view() -> None:
                 side_id=selected_side_id,
             )
         _render_product_review(storage, baseline, selected_side_id)
+        if baseline.status == "approved":
+            from .inspection_page import render_inspection_section
+            render_inspection_section(storage, baseline)
     else:
         st.info(
             "Legacy single-reference baseline. Existing image and regions "

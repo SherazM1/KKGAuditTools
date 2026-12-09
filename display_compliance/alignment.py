@@ -1,7 +1,9 @@
-"""Future image-alignment boundary for Display Compliance.
+"""Optional future local geometric-warp boundary.
 
-This module will align an inspection image geometrically to its selected
-baseline before region comparison.
+Current side-photo inspection establishes correspondence between a saved
+structured reference layout and one production photo, without sending a baseline image.
+It never pretends production pixels are aligned or
+calls this unimplemented warp. Unreliable correspondence must be unresolved.
 """
 
 from __future__ import annotations

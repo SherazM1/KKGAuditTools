@@ -1,0 +1,141 @@
+"""Approved-side inspection UI; only explicit Check Images starts paid work."""
+import threading
+
+import streamlit as st
+from streamlit.errors import StreamlitSecretNotFoundError
+
+from .inspection_provider import InspectionSettings, OpenAIComparisonProvider
+from .inspection_storage import InspectionStorage
+from .inspection_service import plan_batch, create_batch, run_batch, stop_batch, resume_batch, batch_summary, export_diagnostics
+
+
+def _start(store, batch_id, settings, provider):
+    # The worker never accesses Streamlit. A process restart leaves in-flight
+    # reservations intact rather than silently retrying an uncertain request.
+    def work():
+        try:
+            run_batch(store, batch_id, settings, provider)
+        except Exception:
+            # Preserve the ledger and all completed results; no automatic retry.
+            with store.lock(batch_id):
+                batch = store.load(batch_id)
+                batch["status"] = "worker_interrupted"
+                store.write(batch)
+    threading.Thread(target=work, name=f"side-inspection-{batch_id}", daemon=True).start()
+
+
+def render_inspection_section(baseline_storage, baseline):
+    if baseline.status != "approved":
+        return
+    st.subheader("Inspect Display Side")
+    st.caption("Each photo is checked independently against one approved side. This is not whole-display certification.")
+    st.caption("The saved approved map supplies expected products and reference-layout locations. Only the production photo is sent; no baseline photo or crops. Camera/perspective correspondence must be established, otherwise the result needs review.")
+    store = InspectionStorage(baseline_storage)
+    sides = {s.side_id: s for s in baseline.sides}
+    sid = st.selectbox("Approved side to inspect", [None, *sides], format_func=lambda x: "Select a side" if x is None else sides[x].name,
+                       key=f"inspection_side_{baseline.baseline_id}")
+    if sid is None:
+        return
+    settings = None
+    try:
+        try:
+            secrets = st.secrets.to_dict()
+        except (FileNotFoundError, StreamlitSecretNotFoundError):
+            secrets = {}
+        settings = InspectionSettings.from_server(secrets)
+    except ValueError as exc:
+        st.info(str(exc))
+    context = f"{baseline.baseline_id}_{baseline.revision}_{sid}"
+    if settings is not None:
+        st.caption(f"Model: {settings.model}. Maximum {settings.max_images} photos, 20 MB/24 million pixels each; batch 80 MB/48 million pixels. Submitted longest side ≤{settings.max_side}px, {settings.detail} detail. One request per fresh photo, no automatic retries.")
+        uploads = st.file_uploader("Production photos", type=["png", "jpg", "jpeg"], accept_multiple_files=True, key=f"inspection_uploads_{context}")
+        if uploads:
+            provider = OpenAIComparisonProvider(settings)
+            try:
+                plan = plan_batch(store, baseline.baseline_id, sid, [(u.name, u.getvalue()) for u in uploads], settings, provider)
+                st.write(f"{len(uploads)} uploads · approved {baseline.name} / {sides[sid].name} · revision {baseline.revision}")
+                st.write(f"Projected maximum reservation: USD {plan.projected_microusd/1e6:.4f}; batch allowance USD {settings.budget_microusd/1e6:.4f}. {plan.reuse_count} uploads eligible for cached/duplicate analysis reuse.")
+                st.caption("Application-side estimates, not invoice guarantees. Reservations use the documented full context ceiling; no prompt-cache discount is assumed. Unknown usage retains its reservation.")
+                if plan.projected_microusd > settings.budget_microusd:
+                    st.warning("Projected reservations exceed the batch allowance. Reduce the upload count or explicitly configure an adequate inspection allowance before checking.")
+            except (ValueError, OSError) as exc:
+                st.error(str(exc))
+            else:
+                if st.button("Check Images", disabled=plan.projected_microusd > settings.budget_microusd, key=f"inspection_check_{context}"):
+                    try:
+                        batch = create_batch(store, plan, settings, provider)
+                    except (ValueError, OSError) as exc:
+                        st.error(str(exc))
+                    else:
+                        st.session_state[f"inspection_batch_{context}"] = batch["batch_id"]
+                        _start(store, batch["batch_id"], settings, provider)
+                        st.rerun()
+    batches = store.batches(baseline.baseline_id, sid)
+    if not batches:
+        return
+    options = {b["batch_id"]: b for b in batches}
+    batch_key = f"inspection_batch_{context}"
+    if st.session_state.get(batch_key) not in options:
+        st.session_state[batch_key] = batches[0]["batch_id"]
+    bid = st.selectbox("Saved side-photo inspection batch", list(options), format_func=lambda b: f"{options[b]['created_at']} · {len(options[b]['items'])} uploads · {b[:8]}", key=batch_key)
+    _render_batch(store, bid, settings)
+
+
+@st.fragment(run_every="1s")
+def _render_batch(store, batch_id, settings):
+    """Polling, opening and downloading only read stored results; never execute AI."""
+    batch = store.load(batch_id)
+    summary = batch_summary(batch)
+    done = sum(i["status"] not in ("pending", "processing", "stopped") for i in batch["items"])
+    st.progress(done/len(batch["items"]), text=f"{done} of {len(batch['items'])} results recorded · {batch['status']}")
+    if batch["execution_kind"] == "mock":
+        st.warning("API-STUB inspection results: software tests, not real recognition or measured charges.")
+    st.write(summary["message"])
+    spend = "unknown / not yet reported" if summary["reported_estimated_microusd"] is None else f"USD {summary['reported_estimated_microusd']/1e6:.6f} (known-cost subtotal)"
+    st.caption(f"Reported estimated new spend: {spend}; accounted/reserved allowance: USD {summary['accounted_microusd']/1e6:.4f}; {summary['unknown_usage_count']} unknown-usage reservations retained. {summary['reused']} reused results have zero new processing charge.")
+    st.caption(f"Recorded processing: {summary['processing_seconds']:.2f}s; {summary['request_count']} fresh requests. Per-image and provider timing are available in diagnostics.")
+    if batch["status"] in ("running", "ready"):
+        if st.button("Stop Before Next Image", key=f"inspection_stop_{batch_id}"):
+            stop_batch(store, batch_id)
+            st.rerun(scope="fragment")
+        st.caption("Stopping preserves completed results and does not cancel an already submitted request.")
+    elif batch["status"] == "stopped" and settings is not None and batch["configuration"] == settings.configuration and any(i["status"] == "stopped" for i in batch["items"]):
+        if st.button("Resume Unchecked Images", key=f"inspection_resume_{batch_id}"):
+            resume_batch(store, batch_id)
+            _start(store, batch_id, settings, OpenAIComparisonProvider(settings))
+            st.rerun(scope="fragment")
+    if settings is not None and batch["configuration"] != settings.configuration:
+        st.info("This saved batch used an older inspection mode/configuration. Its results remain historical; create a new batch for structured-map-only checking.")
+    if any(i["status"] == "processing" for i in batch["items"]):
+        st.caption("An in-flight or interrupted claim retains its reservation. It is never retried automatically.")
+    expected = {p["position_id"]: p for p in batch["expected_positions"]}
+    for item in batch["items"]:
+        if item["status"] == "match" and not item["reused"] and not item["duplicate_of"]:
+            continue
+        label = f"{item['index']}. {item['filename']} · {item['status']}"
+        if item["reused"]:
+            label += " · reused analysis"
+        if item["duplicate_of"]:
+            label += " · duplicate upload"
+        with st.expander(label):
+            if item["duplicate_of"] or item["reused"]:
+                st.write("Identical normalized photo; not independent evidence of a separate physical display.")
+            if item["error_category"]:
+                st.write(f"Processing state: {item['error_category']}. No automatic retry.")
+            if item["response"]:
+                rows = []
+                for exception in item["response"]["exceptions"]:
+                    p = expected[exception["position_id"]]
+                    rows.append(dict(Position=p["number"], Expected=p["name"], Variants=str(p["variants"]),
+                                     Finding={"wrong_product": "Product/variant mismatch", "empty": "Empty lane", "unable_to_verify": "Unable to verify"}[exception["kind"]],
+                                     Observed=exception["observed"]))
+                if rows:
+                    st.dataframe(rows, hide_index=True)
+            path = store.image_path(batch_id, item["upload_id"])
+            if path.is_file():
+                st.image(str(path), caption=f"Upload {item['index']}: {item['filename']}")
+    with st.expander("Recurring Inspection Diagnostics"):
+        json_text, csv_text = export_diagnostics(batch)
+        st.json(dict(batch_id=batch_id, totals=summary, pricing_version=batch["pricing_version"], configuration=batch["configuration"]))
+        st.download_button("Download Inspection JSON", json_text, file_name=f"inspection_{batch_id}.json", mime="application/json", key=f"inspection_json_{batch_id}")
+        st.download_button("Download Inspection CSV", csv_text, file_name=f"inspection_{batch_id}.csv", mime="text/csv", key=f"inspection_csv_{batch_id}")

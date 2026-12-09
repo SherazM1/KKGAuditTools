@@ -1,15 +1,20 @@
-"""Future inspection-comparison boundary for Display Compliance.
-
-This module will compare aligned observed regions against baseline expected
-regions.
-"""
+"""Side-photo comparison: reference boxes are never applied to production pixels."""
 
 from __future__ import annotations
 
-from .models import DisplayBaseline, InspectionResult
+from .inspection_models import ComparisonRequest, ComparisonProvider, ComparisonResponse
 
 
-def inspect_image(*, baseline: DisplayBaseline, image_bytes: bytes) -> InspectionResult:
-    """Inspect one image against a selected display baseline."""
-    raise NotImplementedError("Display Compliance inspection comparison is not implemented yet.")
+def inspect_image(*, request: ComparisonRequest, provider: ComparisonProvider) -> ComparisonResponse:
+    request.validate_layout()
+    result = provider.compare(request)
+    if not isinstance(result, ComparisonResponse):
+        raise ValueError("Invalid comparison provider response.")
+    try:
+        result.validate({p.position_id for p in request.positions})
+    except ValueError as exc:
+        exc.usage = result.usage
+        exc.request_id = result.request_id
+        raise
+    return result
 
