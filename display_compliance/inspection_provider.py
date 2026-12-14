@@ -14,10 +14,11 @@ import os
 
 from .inspection_models import (
     ComparisonRequest, ObservedComparison, PROMPT_VERSION, SCHEMA_VERSION, MAX_POSITIONS,
-    REFERENCE_MODE, CONFIG_VERSION, ObservationRequest,
+    REFERENCE_MODE, CONFIG_VERSION, ObservationRequest, MAX_RESPONSE_BYTES,
 )
 from .vision_provider import reported_usage
 from .inspection_evidence import reviewed_layout
+from .inspection_localization import COORDINATES, REASONS, SURFACES
 
 MODEL = "gpt-5.4-mini-2026-03-17"
 PRICING_VERSION = "openai-gpt-5.4-mini-standard-usd-2026-12-09"
@@ -107,7 +108,17 @@ class InspectionSettings:
 def response_schema():
     def obj(properties):
         return dict(type="object", properties=properties, required=list(properties), additionalProperties=False)
+    point = dict(type="array", minItems=2, maxItems=2, items=dict(type="number", minimum=0, maximum=1))
+    reason_codes = dict(type="array", maxItems=3, items=dict(type="string", enum=list(REASONS)))
+    edge_row = obj(dict(state=dict(type="string", enum=["located", "uncertain", "unavailable"]),
+                        numbers=dict(type="array", maxItems=MAX_POSITIONS, items=dict(type="integer", minimum=1, maximum=MAX_POSITIONS))))
     return obj(dict(
+        localization=obj(dict(
+            coordinate_space=dict(type="string", enum=[COORDINATES]),
+            boundary=dict(anyOf=[dict(type="null"), dict(type="array", minItems=4, maxItems=4, items=point)]),
+            scope=dict(type="string", enum=["front_facing", "uncertain", "unavailable"]),
+            first_row=edge_row, last_row=edge_row, reasons=reason_codes,
+        )),
         correspondence=dict(type="string", enum=["established", "uncertain", "unavailable"]),
         observations=dict(type="array", minItems=1, maxItems=MAX_POSITIONS, items=obj(dict(
             number=dict(type="integer", minimum=1, maximum=MAX_POSITIONS),
@@ -116,6 +127,11 @@ def response_schema():
                 key=dict(type="string", minLength=1, maxLength=80), value=dict(type=["string", "null"], maxLength=160),
             ))),
             state=dict(type="string", enum=["observed", "empty", "unable_to_verify"]),
+            location_state=dict(type="string", enum=["located", "uncertain", "unlocatable"]),
+            box=dict(anyOf=[dict(type="null"), dict(type="array", minItems=4, maxItems=4,
+                                                items=dict(type="number", minimum=0, maximum=1))]),
+            surface=dict(type="string", enum=list(SURFACES)),
+            location_reasons=reason_codes,
         ))),
     ))
 
@@ -142,17 +158,31 @@ def comparison_prompt(request: ComparisonRequest):
         "do not depend on conversation memory or provider prompt-cache hits. "
         "Reference dimensions and normalized xywh boxes describe REFERENCE-LAYOUT locations with a top-left origin, "
         "NOT guaranteed pixel locations in this newly photographed production image. "
-        "Establish one-to-one positional correspondence from map geometry, derived rows and column_in_row addresses, "
+        "Establish one-to-one positional correspondence from saved group rows and column_in_row addresses, "
         "and shelf rows/lane order visible in production. Count physical rows top-to-bottom and columns left-to-right, "
         "independent of product identity; do not renumber or reorder positions to follow products. "
         "accounting for reasonable camera/perspective differences; "
         "do not use product identity alone to remap swapped lanes. If camera angle, crop, occlusion, or framing prevents "
         "reliable correspondence, or layout requires_review is true, return correspondence uncertain/unavailable and "
         "unable_to_verify observations. A cropped first row is not row 1 of the full layout. "
+        "First locate the single target FRONT-FACING PRODUCT AREA from fixture structure, not recognized products. "
+        "The boundary tightly encloses all physical slot rows including vacant lanes, excluding headers, signage, "
+        "background merchandise and side-facing stacks. If scope is ambiguous or multiple fixtures fit, mark scope uncertain. "
+        "Return localization.coordinate_space normalized_production_xywh_top_left: all coordinates are fractions of "
+        "the oriented submitted production image (x rightward, y downward), never reference coordinates. "
+        "Return boundary as four [x,y] points in TL,TR,BR,BL order, or null if not locatable. "
+        "For each SAVED number return the axis-aligned production box [x,y,width,height] of that physical front slot, "
+        "location_state located/uncertain/unlocatable, surface, and up to three short location_reasons codes. "
+        "Use null box for unlocatable slots; never fabricate boxes. Identify first_row and last_row coverage with "
+        "their complete saved number lists in physical lane order; state located only when row extents are actually supported. "
+        "Empty, occluded, cropped or missing slots KEEP their original addresses. Never compact rows or shift later slots. "
+        "Preserve unequal saved row lengths. Do not invent a new arrangement to fit visible products. "
+        "A readable identity is not proof of location; localization uncertainty is separate from identity readability. "
+        "Never exclude an unexpected product physically occupying a valid front slot merely because of its identity. "
         "For EVERY numbered position report ONLY what is ACTUALLY VISIBLE AT THAT LOCATION: a short readable product/service "
         "identity, observed requested attributes and state observed/empty/unable_to_verify. "
         "Observe each location independently; a product elsewhere does not provide evidence at this position. "
-        "Do not rearrange slots to follow identities. Do not return a match assertion, checked-ID list, or explanations. "
+        "Do not rearrange slots to follow identities. Do not return a match assertion, checked-ID list, or free-form explanations. "
         "Read each requested attribute independently, including designs where requested. Use the supplied attribute keys "
         "but only readable observed values; omit unreadable keys or use null. Never guess missing values. "
         "Use empty ONLY when the corresponding lane is clearly visible and vacant, with null identity and no variants. "
@@ -170,12 +200,14 @@ def request_allowance(request, settings):
         else request
     )
     neutral_request.validate_layout()
-    observation_floor = sum(
-        48 + 16 * len(slot.required_attributes)
+    # Planning estimate for area/edge evidence plus each box/state/reason/identity.
+    # It is neither tokenizer proof nor a guarantee that a response will fit.
+    observation_floor = 256 + sum(
+        112 + 16 * len(slot.required_attributes)
         for slot in neutral_request.positions
     )
     if observation_floor > settings.output_cap:
-        raise InspectionUnavailable(f"{len(request.positions)} required position observations exceed the configured output capacity ({settings.output_cap} tokens; planning floor {observation_floor}). Explicit configuration review is required; evidence will not be truncated.")
+        raise InspectionUnavailable(f"{len(request.positions)} required position observations exceed the configured output capacity ({settings.output_cap} tokens; planning estimate {observation_floor}). Explicit configuration review is required; evidence will not be truncated.")
     text_bytes = len(comparison_prompt(request).encode())+len(json.dumps(response_schema()).encode())
     patch_counts = [math.ceil(request.production.submitted_size[0]/32)*math.ceil(request.production.submitted_size[1]/32)]
     budget = 2500 if settings.detail == "high" else 10000
@@ -188,6 +220,7 @@ def request_allowance(request, settings):
                 reference_mode=REFERENCE_MODE, production_image_count=1, reference_image_count=0,
                 required_observation_count=len(request.positions), schema_version=SCHEMA_VERSION,
                 required_observation_token_floor=observation_floor,
+                output_planning_version="localization-fields-estimate-v2", output_capacity_is_estimate=True,
                 context_utf8_bytes=text_bytes, image_token_upper_bound=image_tokens, image_patch_counts=patch_counts,
                 output_token_cap=settings.output_cap, bound_version="documented-context-ceiling-v1",
                 pricing_version=PRICING_VERSION, pricing_source=PRICING_SOURCE, tokenization_source=TOKEN_SOURCE,
@@ -224,6 +257,7 @@ class OpenAIComparisonProvider:
         if request.configuration != self.settings.configuration:
             raise InspectionUnavailable("Inspection provider configuration changed.")
 
+        request_allowance(request, self.settings)  # Fail before client construction, including direct adapter use.
         prompt = comparison_prompt(request)
         schema = response_schema()
 
@@ -276,4 +310,20 @@ class OpenAIComparisonProvider:
         try:
             return replace(ObservedComparison.from_json(getattr(result, "output_text", None)), usage=usage, request_id=request_id)
         except ValueError:
-            raise InspectionProviderError("invalid_response", usage=usage, request_id=request_id) from None
+            error = InspectionProviderError("invalid_response", usage=usage, request_id=request_id)
+            text = getattr(result, "output_text", None)
+            if type(text) is str and len(text.encode()) <= MAX_RESPONSE_BYTES:
+                try:
+                    raw = json.loads(text)
+                    if isinstance(raw, dict):
+                        evidence = dict(localization=raw.get("localization"),
+                                        correspondence=raw.get("correspondence"),
+                                        observations=raw.get("observations") if isinstance(raw.get("observations"), list) else [],
+                                        raw_response=text,
+                                        backend_validation=dict(backend_correspondence="unavailable", reasons=["invalid_response_contract"],
+                                                                affected_positions=[p.number for p in request.positions]))
+                        if len(json.dumps(evidence, allow_nan=False).encode()) <= MAX_RESPONSE_BYTES:
+                            error.observed_evidence = evidence
+                except (ValueError, TypeError, RecursionError):
+                    pass
+            raise error from None

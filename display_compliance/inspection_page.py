@@ -16,6 +16,30 @@ _workers = set()
 _worker_guard = threading.Lock()
 
 
+def _localization_preview(path, evidence):
+    """Local diagnostic overlay only; never used for scoring or sent to AI."""
+    from PIL import Image, ImageDraw
+    from .inspection_localization import _numbers
+    with Image.open(path) as source:
+        preview = source.convert("RGB")
+    draw = ImageDraw.Draw(preview)
+    width, height = preview.size
+    localization = evidence.get("localization")
+    boundary = localization.get("boundary") if isinstance(localization, dict) else None
+    if isinstance(boundary, (list, tuple)) and len(boundary) == 4 and all(_numbers(p, 2) and min(p) >= 0 and max(p) <= 1 for p in boundary):
+        draw.line([(x*width, y*height) for x,y in [*boundary, boundary[0]]], fill="blue", width=3)
+    for observation in evidence.get("observations", []):
+        if not isinstance(observation, dict):
+            continue
+        box = observation.get("box")
+        if _numbers(box, 4):
+            x, y, w, h = box
+            if min(x,y) >= 0 and min(w,h) > 0 and x+w <= 1 and y+h <= 1:
+                draw.rectangle((x*width,y*height,(x+w)*width,(y+h)*height), outline="red", width=2)
+                draw.text((x*width,y*height), str(observation.get("number")), fill="red", stroke_width=1, stroke_fill="white")
+    return preview
+
+
 def _batch_active(store, batch_id, batch):
     with _worker_guard:
         local = (str(store.root.resolve()), batch_id) in _workers
@@ -263,10 +287,18 @@ def _render_batch(store, batch_id, settings):
         evidence_rows = []
         for item in batch["items"]:
             evidence = item.get("response") or item.get("observed_evidence") or {}
+            if evidence.get("localization"):
+                st.json(dict(upload=item["index"], provider_correspondence=evidence.get("provider_correspondence", evidence.get("correspondence")),
+                             localization=evidence["localization"], backend_validation=evidence.get("backend_validation")))
+                path = store.image_path(batch_id, item["upload_id"])
+                if path.is_file() and st.checkbox("View assigned production regions", key=f"inspection_regions_{batch_id}_{item['upload_id']}"):
+                    st.image(_localization_preview(path, evidence), caption="Returned evidence: blue product-area boundary; red numbered slots. Geometry consistency does not prove fixture selection.")
             for observed in evidence.get("observations", []):
                 if isinstance(observed, dict):
                     evidence_rows.append(dict(Upload=item["index"], Filename=item["filename"], Position=str(observed.get("number")),
-                                              Observed=str(observed.get("identity") or ""), Variants=str(observed.get("variants")), State=str(observed.get("state"))))
+                                              Observed=str(observed.get("identity") or ""), Variants=str(observed.get("variants")), State=str(observed.get("state")),
+                                              Location=str(observed.get("location_state", "historical: unavailable")), Box=str(observed.get("box")),
+                                              Surface=str(observed.get("surface")), LocationReasons=str(observed.get("location_reasons"))))
         if evidence_rows:
             st.dataframe(evidence_rows, hide_index=True)
         st.download_button("Download Inspection JSON", json_text, file_name=f"inspection_{batch_id}.json", mime="application/json", key=f"inspection_json_{batch_id}")

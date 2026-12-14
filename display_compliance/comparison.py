@@ -20,6 +20,11 @@ def inspect_image(*, request: ComparisonRequest, provider: ComparisonProvider) -
         exc.request_id = result.request_id
         try:
             evidence = asdict(result)
+            evidence["backend_validation"] = dict(
+                backend_correspondence="unavailable", validation_reason=str(exc)[:240],
+                affected_positions=[p.number for p in request.positions],
+                localization=dict(established=False, reasons=["invalid_observation_contract"]),
+            )
             if len(json.dumps(evidence, allow_nan=False).encode()) <= MAX_RESPONSE_BYTES:
                 exc.observed_evidence = evidence
         except (TypeError, ValueError, RecursionError):

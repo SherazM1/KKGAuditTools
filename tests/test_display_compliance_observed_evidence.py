@@ -1,5 +1,5 @@
 """False-pass regressions with explicit observed evidence, not real-photo accuracy tests."""
-from display_control_helpers import reviewed_structure
+from display_control_helpers import reviewed_structure, localized_evidence, observation_wire
 from dataclasses import asdict, replace
 from io import BytesIO
 import base64
@@ -49,7 +49,7 @@ def positions():
 def clean_observations(positions):
     # Stub fixture explicitly supplies observed evidence; production scoring
     # never fills missing observations from expected values.
-    return ObservedComparison("established", tuple(PositionObservation(p.number, p.name, dict(p.variants), "observed") for p in positions))
+    return localized_evidence(positions, ObservedComparison("established", tuple(PositionObservation(p.number, p.name, dict(p.variants), "observed") for p in positions)))
 
 
 def swapped_observations(positions):
@@ -172,6 +172,7 @@ def test_ambiguous_layout_or_correspondence_prevents_pass(positions):
 def test_material_variants_remain_discrepancies(expected, observed):
     p = ExpectedPosition("stable", 1, "Same brand", {"required_variant": expected}, (.1, .1, .2, .2), 1, 1)
     evidence = ObservedComparison("established", (PositionObservation(1, "Same brand", {"required_variant": observed}, "observed"),))
+    evidence = localized_evidence((p,), evidence)
     assert compare_observations((p,), evidence).exceptions[0].kind == "wrong_product"
 
 
@@ -250,8 +251,7 @@ def test_pair_wire_payload_saved_evidence_cache_invalidation_and_no_generation(t
     def respond(**kwargs):
         calls.append(kwargs)
         sample = evidence[len(calls)-1]
-        wire = dict(correspondence=sample.correspondence, observations=[dict(number=o.number, identity=o.identity,
-            variants=[dict(key=k, value=v) for k, v in o.variants.items()], state=o.state) for o in sample.observations])
+        wire = observation_wire(sample)
         return SimpleNamespace(status="completed", output_text=json.dumps(wire), usage=None)
     def factory(**kwargs):
         init.append(kwargs)

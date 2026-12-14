@@ -4,14 +4,14 @@ import json
 import math
 from typing import Protocol
 
-PROMPT_VERSION = "neutral-physical-slots-v4"
-SCHEMA_VERSION = "position-observations-v2"
-CHECKER_VERSION = "saved-control-checker-v4"
-CONFIG_VERSION = "reviewed-control-inspection-v4"
+PROMPT_VERSION = "localized-physical-slots-v5"
+SCHEMA_VERSION = "localized-observations-v3"
+CHECKER_VERSION = "production-localization-checker-v5"
+CONFIG_VERSION = "localized-control-inspection-v5"
 REFERENCE_MODE = "structured_map_only"
 IMAGE_VERSION = "oriented-rgb-jpeg90-v1"
 MAX_POSITIONS = 160
-MAX_RESPONSE_BYTES = 64000
+MAX_RESPONSE_BYTES = 128000  # Bounded additional geometry; no output-cap change.
 
 
 @dataclass(frozen=True)
@@ -162,6 +162,10 @@ class PositionObservation:
     identity: str | None
     variants: dict[str, str | None]
     state: str  # observed, empty, unable_to_verify
+    location_state: str = "unlocatable"
+    box: tuple[float, float, float, float] | None = None
+    surface: str = "uncertain"
+    location_reasons: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)
@@ -171,6 +175,7 @@ class ObservedComparison:
     observations: tuple[PositionObservation, ...]
     usage: dict = field(default_factory=dict)
     request_id: str | None = None
+    localization: dict = field(default_factory=dict)
 
     @classmethod
     def from_json(cls, text):
@@ -185,13 +190,13 @@ class ObservedComparison:
             return obj
         try:
             data = json.loads(text, object_pairs_hook=unique_object)
-            if not isinstance(data, dict) or set(data) != {"correspondence", "observations"}:
+            if not isinstance(data, dict) or set(data) != {"correspondence", "observations", "localization"}:
                 raise ValueError("Per-position observed evidence is required; overall match assertions are unsupported.")
             if not isinstance(data["observations"], list) or not 1 <= len(data["observations"]) <= MAX_POSITIONS:
                 raise ValueError("Explicit bounded observations are required.")
             observations = []
             for item in data["observations"]:
-                if not isinstance(item, dict) or set(item) != {"number", "identity", "variants", "state"}:
+                if not isinstance(item, dict) or set(item) != {"number", "identity", "variants", "state", "location_state", "box", "surface", "location_reasons"}:
                     raise ValueError("Malformed position observation.")
                 if not isinstance(item["variants"], list) or len(item["variants"]) > 20:
                     raise ValueError("Malformed observed variants.")
@@ -200,8 +205,9 @@ class ObservedComparison:
                     if not isinstance(pair, dict) or set(pair) != {"key", "value"} or type(pair["key"]) is not str or pair["key"] in variants:
                         raise ValueError("Malformed or duplicate observed variant.")
                     variants[pair["key"]] = pair["value"]
-                observations.append(PositionObservation(item["number"], item["identity"], variants, item["state"]))
-            return cls(data["correspondence"], tuple(observations))
+                observations.append(PositionObservation(item["number"], item["identity"], variants, item["state"],
+                    item["location_state"], item["box"], item["surface"], item["location_reasons"]))
+            return cls(data["correspondence"], tuple(observations), localization=data["localization"])
         except (TypeError, KeyError, json.JSONDecodeError, RecursionError) as exc:
             raise ValueError("Malformed per-position observations.") from exc
 
@@ -244,6 +250,7 @@ class ComparisonResponse:
     observations: tuple[PositionObservation, ...] = ()  # Persisted provider evidence, never inferred from expectations.
     provider_correspondence: str | None = None
     backend_validation: dict = field(default_factory=dict)
+    localization: dict = field(default_factory=dict)
 
     def validate(self, expected_ids):
         if self.outcome not in ("match", "mismatch", "needs_review") or self.coverage not in ("complete", "incomplete", "uncertain") or self.correspondence not in ("established", "uncertain", "unavailable"):

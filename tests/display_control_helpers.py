@@ -1,6 +1,34 @@
 """Explicit structural-review fixtures for tests that approve saved identities."""
 from display_compliance.comparison_control import control_rows, save_control_draft
 from display_compliance.lifecycle import confirm_coverage
+from dataclasses import asdict, replace
+
+
+def localized_evidence(positions, evidence):
+    """Synthetic physical-slot geometry for stubs; never a detection accuracy claim."""
+    groups = sorted({p.group for p in positions})
+    lengths = {group: sum(p.group == group for p in positions) for group in groups}
+    slots = {p.number: p for p in positions}
+    observations = []
+    for observation in evidence.observations:
+        slot = slots[observation.number]
+        width, height = .9/lengths[slot.group], .9/len(groups)
+        box = (.05+(slot.lane-1+.08)*width, .05+(groups.index(slot.group)+.08)*height, .84*width, .84*height)
+        observations.append(replace(observation, box=box, location_state="located", surface="front_slot", location_reasons=()))
+    def row(group):
+        return dict(state="located", numbers=[p.number for p in sorted(positions, key=lambda p: p.lane) if p.group == group])
+    return replace(evidence, observations=tuple(observations), localization=dict(
+        coordinate_space="normalized_production_xywh_top_left", boundary=[[.05,.05],[.95,.05],[.95,.95],[.05,.95]],
+        scope="front_facing", first_row=row(groups[0]), last_row=row(groups[-1]), reasons=[]))
+
+
+def observation_wire(evidence):
+    data = dict(correspondence=evidence.correspondence, localization=evidence.localization, observations=[])
+    for observation in evidence.observations:
+        row = asdict(observation)
+        row["variants"] = [dict(key=k, value=v) for k, v in observation.variants.items()]
+        data["observations"].append(row)
+    return data
 
 
 def reviewed_structure(store, baseline):

@@ -1,4 +1,5 @@
 """Reviewed controls, neutral observations, and idle lifecycle: software regressions only."""
+from display_control_helpers import localized_evidence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, replace
 from datetime import datetime, timezone, timedelta
@@ -197,7 +198,7 @@ def test_neutral_payload_backend_control_and_diagnostics(setup):
         if len(captured) == 1:
             observed[17] = replace(observed[17], identity=expected[22]["name"])
             observed[21] = replace(observed[21], identity=expected[18]["name"])
-        return ObservedComparison("established", tuple(observed))
+        return localized_evidence(request.positions, ObservedComparison("established", tuple(observed)))
     provider.compare = compare
     inspections = InspectionStorage(store)
     plan = plan_batch(inspections, approved.baseline_id, side.side_id, [("swap.png", image_bytes("red")), ("clean.png", image_bytes("blue"))], settings, provider)
@@ -263,7 +264,7 @@ def test_duplicate_worker_start_and_idle_exports_do_not_repeat_work(setup, monke
     store, b, settings = setup
     approved = approve(store, b)
     provider = SimpleNamespace(provider_id="worker-stub", execution_kind="mock")
-    provider.compare = lambda request: ObservedComparison("established", tuple(PositionObservation(p.number, f"EXPECTED_PRODUCT_SENTINEL_{p.number}", {"denomination": "$25"}, "observed") for p in request.positions))
+    provider.compare = lambda request: localized_evidence(request.positions, ObservedComparison("established", tuple(PositionObservation(p.number, f"EXPECTED_PRODUCT_SENTINEL_{p.number}", {"denomination": "$25"}, "observed") for p in request.positions)))
     inspections = InspectionStorage(store)
     plan = plan_batch(inspections, approved.baseline_id, approved.sides[0].side_id, [("test.png", image_bytes("blue"))], settings, provider)
     batch = create_batch(inspections, plan, settings, provider)
@@ -271,7 +272,8 @@ def test_duplicate_worker_start_and_idle_exports_do_not_repeat_work(setup, monke
     class DeferredThread:
         def __init__(self, target, **kwargs): self.target = target
         def start(self): threads.append(self)
-    monkeypatch.setattr(page.threading, "Thread", DeferredThread)
+    # Replace only the page's thread factory, not Python's global Thread class.
+    monkeypatch.setattr(page, "threading", SimpleNamespace(Thread=DeferredThread))
     assert page._start(inspections, batch["batch_id"], settings, provider)
     assert page._start(inspections, batch["batch_id"], settings, provider) is False
     assert len(threads) == 1 and polling_active(inspections.load(batch["batch_id"]))
@@ -322,7 +324,7 @@ def test_completed_ui_mounts_no_timer_and_reopening_writes_nothing(setup, monkey
     calls = []
     def compare(request):
         calls.append(request)
-        return ObservedComparison("established", tuple(PositionObservation(p.number, f"EXPECTED_PRODUCT_SENTINEL_{p.number}", {"denomination": "$25"}, "observed") for p in request.positions))
+        return localized_evidence(request.positions, ObservedComparison("established", tuple(PositionObservation(p.number, f"EXPECTED_PRODUCT_SENTINEL_{p.number}", {"denomination": "$25"}, "observed") for p in request.positions)))
     provider.compare = compare
     inspections = InspectionStorage(store)
     plan = plan_batch(inspections, approved.baseline_id, approved.sides[0].side_id, [("test.png", image_bytes("blue"))], settings, provider)
@@ -339,6 +341,8 @@ def test_completed_ui_mounts_no_timer_and_reopening_writes_nothing(setup, monkey
     app.selectbox(key=f"inspection_side_{approved.baseline_id}").select(approved.sides[0].side_id).run()
     assert not app.exception
     app.run()
+    assert not app.exception and len(calls) == 1
+    app.checkbox(key=f"inspection_regions_{batch['batch_id']}_{batch['items'][0]['upload_id']}").check().run()
     assert not app.exception and len(calls) == 1
     assert (inspections.directory(batch["batch_id"])/"batch.json").read_bytes() == original
     assert len(app.get("download_button")) >= 2

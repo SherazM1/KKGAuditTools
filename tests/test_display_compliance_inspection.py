@@ -1,6 +1,6 @@
 """Side-photo inspection software tests. Stubs do not establish recognition accuracy."""
 from concurrent.futures import ThreadPoolExecutor
-from display_control_helpers import reviewed_structure
+from display_control_helpers import reviewed_structure, localized_evidence, observation_wire
 from dataclasses import asdict, replace
 from datetime import datetime, timezone, timedelta
 from io import BytesIO
@@ -66,9 +66,9 @@ class Stub:
             result = self.responses.pop(0)
             if isinstance(result, Exception):
                 raise result
-            return result
-        return ObservedComparison("established", tuple(PositionObservation(p.number, "Battery brand A" if p.number == 1 else "Gift card brand A", {"pack_count": "4"} if p.number == 1 else {"denomination": "$25"}, "observed") for p in request.positions),
-                                  dict(input=1000, cached_input=0, output=100, reasoning=0), "stub-request")
+            return localized_evidence(request.positions, result) if isinstance(result, ObservedComparison) else result
+        return localized_evidence(request.positions, ObservedComparison("established", tuple(PositionObservation(p.number, "Battery brand A" if p.number == 1 else "Gift card brand A", {"pack_count": "4"} if p.number == 1 else {"denomination": "$25"}, "observed") for p in request.positions),
+                                  dict(input=1000, cached_input=0, output=100, reasoning=0), "stub-request"))
 
 
 def create(store, b, settings, provider, uploads=None):
@@ -331,7 +331,7 @@ def test_atomic_concurrent_claim_and_unknown_usage_reservation(setup):
             self.calls.append(request)
             entered.set()
             assert release.wait(5)
-            return ObservedComparison("established", (PositionObservation(1, "Battery brand A", {"pack_count": "4"}, "observed"), PositionObservation(2, "Gift card brand A", {"denomination": "$25"}, "observed")))
+            return localized_evidence(request.positions, ObservedComparison("established", (PositionObservation(1, "Battery brand A", {"pack_count": "4"}, "observed"), PositionObservation(2, "Gift card brand A", {"denomination": "$25"}, "observed"))))
     provider = Slow()
     batch = create(store, b, settings, provider)
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -392,7 +392,7 @@ def test_cache_invalidation_baseline_and_checker_configuration(setup, monkeypatc
 def test_injected_sdk_request_limits_no_retries_and_usage(setup):
     store, b, settings = setup
     calls, initialization = [], []
-    response_data = dict(correspondence="established", observations=[dict(number=1, identity="Battery brand A", variants=[dict(key="pack_count", value="4")], state="observed"), dict(number=2, identity="Gift card brand A", variants=[dict(key="denomination", value="$25")], state="observed")])
+    response_data = observation_wire(Stub().compare(SimpleNamespace(positions=approved_context(store.baselines, b.baseline_id, b.sides[0].side_id)[2])))
     def create_response(**kwargs):
         calls.append(kwargs)
         return SimpleNamespace(status="completed", output_text=json.dumps(response_data), _request_id="test-id",
@@ -494,7 +494,7 @@ def test_allowance_floor_ignores_retained_optional_variants(setup):
     request = replace(plan.requests[0], positions=positions)
     assert any("promo_text" in position["variants"] for position in control["positions"])
     assert request.positions[0].variants == {"pack_count": "4"}
-    assert request_allowance(request, settings)["required_observation_token_floor"] == 128
+    assert request_allowance(request, settings)["required_observation_token_floor"] == 512
 
 
 @pytest.mark.parametrize("number", [0, MAX_POSITIONS + 1])

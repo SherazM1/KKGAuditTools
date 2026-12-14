@@ -9,6 +9,7 @@ import re
 import unicodedata
 
 from .inspection_models import ComparisonResponse, ObservedComparison, PositionException
+from .inspection_localization import validate_localization
 
 
 def layout_context(positions):
@@ -84,7 +85,8 @@ def evidence_comparison(expected, observed, *, known_identities=()):
 def compare_observations(positions, evidence: ObservedComparison):
     evidence.validate(positions)
     layout = reviewed_layout(positions)
-    located = evidence.correspondence == "established" and not layout["requires_review"]
+    localization = validate_localization(positions, evidence, layout)
+    located = evidence.correspondence == "established" and not layout["requires_review"] and localization["established"]
     observations = {o.number: o for o in evidence.observations}
     known_names = [p.name for p in positions]
     checked, unresolved, exceptions, reasons = [], [], [], {}
@@ -130,12 +132,13 @@ def compare_observations(positions, evidence: ObservedComparison):
         if issues or missing:
             reasons[str(expected.number)] = issues+missing
     outcome = "mismatch" if any(e.kind != "unable_to_verify" for e in exceptions) else "needs_review" if unresolved else "match"
-    correspondence = evidence.correspondence if located else "uncertain" if layout["requires_review"] else evidence.correspondence
+    correspondence = "established" if located else "unavailable" if evidence.correspondence == "unavailable" else "uncertain"
     result = ComparisonResponse(outcome, "incomplete" if unresolved else "complete", correspondence,
                                 tuple(checked), tuple(unresolved), tuple(exceptions), evidence.usage, evidence.request_id, evidence.observations,
                                 evidence.correspondence, dict(saved_layout_valid=not layout["requires_review"], layout_reasons=layout.get("reasons", []),
                                     affected_positions=[p.number for p in positions if p.position_id in unresolved or any(e.position_id == p.position_id for e in exceptions)],
-                                    comparison_reasons=reasons))
+                                    comparison_reasons=reasons, localization=localization,
+                                    backend_correspondence=correspondence), evidence.localization)
     result.validate({p.position_id for p in positions})
     return result
 
