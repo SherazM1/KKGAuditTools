@@ -4,10 +4,10 @@ import json
 import math
 from typing import Protocol
 
-PROMPT_VERSION = "side-position-observations-v3"
+PROMPT_VERSION = "neutral-physical-slots-v4"
 SCHEMA_VERSION = "position-observations-v2"
-CHECKER_VERSION = "observed-identity-checker-v3"
-CONFIG_VERSION = "observed-map-inspection-v3"
+CHECKER_VERSION = "saved-control-checker-v4"
+CONFIG_VERSION = "reviewed-control-inspection-v4"
 REFERENCE_MODE = "structured_map_only"
 IMAGE_VERSION = "oriented-rgb-jpeg90-v1"
 MAX_POSITIONS = 160
@@ -30,6 +30,45 @@ class ExpectedPosition:
     name: str
     variants: dict[str, str]
     reference_box: tuple[float, float, float, float]
+    group: int = 0
+    lane: int = 0
+
+
+@dataclass(frozen=True)
+class NeutralSlot:
+    number: int
+    group: int
+    lane: int
+    reference_box: tuple[float, float, float, float]
+    required_attributes: tuple[str, ...]
+
+
+@dataclass(frozen=True)
+class ObservationRequest:
+    """Provider boundary has no expected names, values, product IDs, or side labels."""
+    production: PreparedInspectionImage
+    reference_dimensions: tuple[int, int]
+    positions: tuple[NeutralSlot, ...]
+    configuration: dict
+    reference_mode: str = REFERENCE_MODE
+
+    def validate_layout(self):
+        from .inspection_evidence import reviewed_layout
+        if self.reference_mode != REFERENCE_MODE or not isinstance(self.positions, tuple) or not 1 <= len(self.positions) <= MAX_POSITIONS or any(not isinstance(p, NeutralSlot) for p in self.positions) or reviewed_layout(self.positions)["requires_review"]:
+            raise ValueError("Neutral observations require valid saved physical slots.")
+        if not isinstance(self.reference_dimensions, tuple) or len(self.reference_dimensions) != 2 or any(type(v) is not int or v <= 0 for v in self.reference_dimensions):
+            raise ValueError("Neutral layout dimensions are invalid.")
+        for slot in self.positions:
+            if type(slot.number) is not int or not 1 <= slot.number <= MAX_POSITIONS or not isinstance(slot.required_attributes, tuple) or len(slot.required_attributes) > 20 or any(type(k) is not str or not k.strip() or len(k) > 80 for k in slot.required_attributes):
+                raise ValueError("Neutral slot numbers/attribute keys exceed schema limits.")
+            box = slot.reference_box
+            if not isinstance(box, tuple) or len(box) != 4 or any(type(v) not in (int, float) or not math.isfinite(v) for v in box):
+                raise ValueError("Neutral slot geometry must be finite normalized xywh.")
+            x, y, w, h = box
+            if min(x, y) < 0 or min(w, h) <= 0 or x+w > 1+1e-9 or y+h > 1+1e-9:
+                raise ValueError("Neutral slot geometry is outside the reference layout.")
+        if len({p.number for p in self.positions}) != len(self.positions):
+            raise ValueError("Neutral slot numbers must be unique.")
 
 
 @dataclass(frozen=True)
@@ -43,14 +82,38 @@ class ComparisonRequest:
     production: PreparedInspectionImage
     configuration: dict
     reference_mode: str = REFERENCE_MODE
+    control_fingerprint: str = ""
 
     def __post_init__(self):
         self.validate_layout()
+
+    def neutral(self):
+        self.validate_layout()
+        request = ObservationRequest(
+            production=self.production,
+            reference_dimensions=self.reference_dimensions,
+            positions=tuple(
+                NeutralSlot(
+                    number=p.number,
+                    group=p.group,
+                    lane=p.lane,
+                    reference_box=p.reference_box,
+                    required_attributes=tuple(p.variants),
+                )
+                for p in self.positions
+            ),
+            configuration=self.configuration,
+            reference_mode=self.reference_mode,
+        )
+        request.validate_layout()
+        return request
 
     def validate_layout(self):
         """Reject missing/ambiguous map locations before any paid work or pass."""
         if self.reference_mode != REFERENCE_MODE:
             raise ValueError("Inspection requires structured-map-only reference data.")
+        if type(self.control_fingerprint) is not str or len(self.control_fingerprint) != 64 or any(c not in "0123456789abcdef" for c in self.control_fingerprint):
+            raise ValueError("Inspection requires a reviewed saved control fingerprint.")
         if not isinstance(self.reference_dimensions, tuple) or len(self.reference_dimensions) != 2 or any(type(v) is not int or v <= 0 for v in self.reference_dimensions):
             raise ValueError("Saved reference-layout dimensions are missing or invalid.")
         if not isinstance(self.positions, tuple) or not 1 <= len(self.positions) <= MAX_POSITIONS:
@@ -59,8 +122,15 @@ class ComparisonRequest:
         for p in self.positions:
             if not isinstance(p, ExpectedPosition) or type(p.position_id) is not str or not p.position_id or p.position_id in ids:
                 raise ValueError("Approved map position IDs must be present and unique.")
-            if type(p.number) is not int or p.number <= 0 or p.number in numbers:
-                raise ValueError("Approved map position numbers must be present and unique.")
+            if (
+                type(p.number) is not int
+                or not 1 <= p.number <= MAX_POSITIONS
+                or p.number in numbers
+            ):
+                raise ValueError(
+                    "Approved map position numbers must be unique "
+                    f"integers from 1 to {MAX_POSITIONS}."
+                )
             if type(p.name) is not str or not p.name.strip() or not isinstance(p.variants, dict) or any(type(k) is not str or type(v) is not str for k, v in p.variants.items()):
                 raise ValueError("Approved product identity/variant data is invalid.")
             box = p.reference_box
@@ -71,13 +141,12 @@ class ComparisonRequest:
                 raise ValueError("Approved map geometry is empty or outside reference-layout bounds.")
             if w*self.reference_dimensions[0] < 1-1e-9 or h*self.reference_dimensions[1] < 1-1e-9:
                 raise ValueError("Approved map geometry is smaller than a reference-layout pixel.")
-            for bx, by, bw, bh in boxes:
-                overlap = max(0, min(x+w, bx+bw)-max(x, bx))*max(0, min(y+h, by+bh)-max(y, by))
-                if overlap/(w*h+bw*bh-overlap) >= .9:
-                    raise ValueError("Approved map locations are indistinguishable; correspondence needs review.")
             ids.add(p.position_id)
             numbers.add(p.number)
             boxes.append(box)
+        from .inspection_evidence import reviewed_layout
+        if reviewed_layout(self.positions)["requires_review"]:
+            raise ValueError("Inspection requires complete unique saved group/lane assignments.")
 
 
 @dataclass(frozen=True)
@@ -173,6 +242,8 @@ class ComparisonResponse:
     usage: dict = field(default_factory=dict)
     request_id: str | None = None
     observations: tuple[PositionObservation, ...] = ()  # Persisted provider evidence, never inferred from expectations.
+    provider_correspondence: str | None = None
+    backend_validation: dict = field(default_factory=dict)
 
     def validate(self, expected_ids):
         if self.outcome not in ("match", "mismatch", "needs_review") or self.coverage not in ("complete", "incomplete", "uncertain") or self.correspondence not in ("established", "uncertain", "unavailable"):
@@ -209,4 +280,4 @@ class ComparisonResponse:
 class ComparisonProvider(Protocol):
     provider_id: str
     execution_kind: str
-    def compare(self, request: ComparisonRequest) -> ObservedComparison: ...
+    def compare(self, request: ObservationRequest) -> ObservedComparison: ...

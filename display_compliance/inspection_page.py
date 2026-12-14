@@ -1,27 +1,115 @@
 """Approved-side inspection UI; only explicit Check Images starts paid work."""
 import threading
+import json
+import logging
+from datetime import datetime, timezone, timedelta
 
 import streamlit as st
 from streamlit.errors import StreamlitSecretNotFoundError
 
 from .inspection_provider import InspectionSettings, OpenAIComparisonProvider
 from .inspection_storage import InspectionStorage
-from .inspection_service import plan_batch, create_batch, run_batch, stop_batch, resume_batch, batch_summary, export_diagnostics
+from .inspection_service import plan_batch, create_batch, run_batch, stop_batch, resume_batch, batch_summary, export_diagnostics, polling_active, batch_work_active, lifecycle_event, lease_valid
+
+logger = logging.getLogger(__name__)
+_workers = set()
+_worker_guard = threading.Lock()
+
+
+def _batch_active(store, batch_id, batch):
+    with _worker_guard:
+        local = (str(store.root.resolve()), batch_id) in _workers
+    return polling_active(batch, local_worker_active=local)
+
+
+def _side_has_active_batch(store, baseline_id, side_id):
+    for batch in store.batches(baseline_id, side_id):
+        with _worker_guard:
+            local = (str(store.root.resolve()), batch["batch_id"]) in _workers
+        if batch_work_active(batch, local_worker_active=local):
+            return True
+    return False
 
 
 def _start(store, batch_id, settings, provider):
     # The worker never accesses Streamlit. A process restart leaves in-flight
     # reservations intact rather than silently retrying an uncertain request.
+    key = (str(store.root.resolve()), batch_id)
+    reservation = store.load(batch_id)
+    token = reservation.get("ownership_token")
+    with store.start_lock(reservation["baseline_id"], reservation["side_id"]):
+        with _worker_guard:
+            if key in _workers:
+                logger.info("Display inspection duplicate_worker_start_blocked batch=%s source=local_registry", batch_id)
+                return False
+            if any(
+                other["batch_id"] != batch_id
+                and batch_work_active(
+                    other,
+                    local_worker_active=(
+                        str(store.root.resolve()), other["batch_id"]
+                    ) in _workers,
+                )
+                for other in store.batches(
+                    reservation["baseline_id"], reservation["side_id"]
+                )
+            ):
+                logger.info(
+                    "Display inspection duplicate_batch_start_blocked "
+                    "batch=%s source=active_side",
+                    batch_id,
+                )
+                return False
+            with store.lock(batch_id):
+                batch = store.load(batch_id)
+                if batch.get("worker_state") == "active" or any(i["status"] == "processing" for i in batch["items"]):
+                    logger.info("Display inspection duplicate_worker_start_blocked batch=%s source=durable_claim", batch_id)
+                    return False
+                if batch["status"] != "ready" or not store.owns(batch, token) or not lease_valid(batch):
+                    logger.info("Display inspection expired_start_blocked batch=%s", batch_id)
+                    return False
+                batch["worker_state"] = "active"
+                batch["worker_deadline"] = (datetime.now(timezone.utc)+timedelta(seconds=settings.timeout+30)).isoformat()
+                lifecycle_event(batch, "worker_started")
+                store.write(batch)
+            _workers.add(key)
+    logger.info("Display inspection worker_started batch=%s", batch_id)
     def work():
         try:
-            run_batch(store, batch_id, settings, provider)
+            run_batch(store, batch_id, settings, provider, ownership_token=token)
         except Exception:
+            logger.exception("Display inspection worker_exception batch=%s", batch_id)
             # Preserve the ledger and all completed results; no automatic retry.
             with store.lock(batch_id):
                 batch = store.load(batch_id)
-                batch["status"] = "worker_interrupted"
-                store.write(batch)
-    threading.Thread(target=work, name=f"side-inspection-{batch_id}", daemon=True).start()
+                if batch.get("ownership_token") == token:
+                    batch["status"] = "worker_interrupted"
+                    lifecycle_event(batch, "worker_interrupted")
+                    store.write(batch)
+        finally:
+            try:
+                with store.lock(batch_id):
+                    batch = store.load(batch_id)
+                    if batch.get("ownership_token") == token:
+                        batch["worker_state"] = "idle"
+                        lifecycle_event(batch, "worker_finished")
+                        store.write(batch)
+            finally:
+                with _worker_guard:
+                    _workers.discard(key)
+            logger.info("Display inspection worker_finished batch=%s", batch_id)
+    try:
+        threading.Thread(target=work, name=f"side-inspection-{batch_id}", daemon=True).start()
+    except Exception:
+        with _worker_guard:
+            _workers.discard(key)
+        with store.lock(batch_id):
+            batch = store.load(batch_id)
+            batch.update(status="worker_interrupted", worker_state="idle")
+            lifecycle_event(batch, "worker_start_failed")
+            store.write(batch)
+        raise
+    return True
 
 
 def render_inspection_section(baseline_storage, baseline):
@@ -36,6 +124,13 @@ def render_inspection_section(baseline_storage, baseline):
                        key=f"inspection_side_{baseline.baseline_id}")
     if sid is None:
         return
+    from .comparison_control import validate_control
+    try:
+        validate_control(baseline, sides[sid])
+        control_ready = True
+    except ValueError as exc:
+        st.warning(str(exc))
+        control_ready = False
     settings = None
     try:
         try:
@@ -46,7 +141,10 @@ def render_inspection_section(baseline_storage, baseline):
     except ValueError as exc:
         st.info(str(exc))
     context = f"{baseline.baseline_id}_{baseline.revision}_{sid}"
-    if settings is not None:
+    side_active = _side_has_active_batch(store, baseline.baseline_id, sid)
+    if side_active:
+        st.info("A batch for this approved baseline and side is active or its worker/submission is uncertain. New checks are blocked until it safely finishes; expiry does not release in-flight work.")
+    if settings is not None and control_ready:
         st.caption(f"Model: {settings.model}. Maximum {settings.max_images} photos, 20 MB/24 million pixels each; batch 80 MB/48 million pixels. Submitted longest side ≤{settings.max_side}px, {settings.detail} detail. One request per fresh photo, no automatic retries.")
         uploads = st.file_uploader("Production photos", type=["png", "jpg", "jpeg"], accept_multiple_files=True, key=f"inspection_uploads_{context}")
         if uploads:
@@ -61,7 +159,7 @@ def render_inspection_section(baseline_storage, baseline):
             except (ValueError, OSError) as exc:
                 st.error(str(exc))
             else:
-                if st.button("Check Images", disabled=plan.projected_microusd > settings.budget_microusd, key=f"inspection_check_{context}"):
+                if st.button("Check Images", disabled=side_active or plan.projected_microusd > settings.budget_microusd, key=f"inspection_check_{context}"):
                     try:
                         batch = create_batch(store, plan, settings, provider)
                     except (ValueError, OSError) as exc:
@@ -78,13 +176,30 @@ def render_inspection_section(baseline_storage, baseline):
     if st.session_state.get(batch_key) not in options:
         st.session_state[batch_key] = batches[0]["batch_id"]
     bid = st.selectbox("Saved side-photo inspection batch", list(options), format_func=lambda b: f"{options[b]['created_at']} · {len(options[b]['items'])} uploads · {b[:8]}", key=batch_key)
-    _render_batch(store, bid, settings)
+    if _batch_active(store, bid, store.load(bid)):
+        _poll_batch(store, bid, settings)
+    else:
+        _render_batch(store, bid, settings)
 
 
 @st.fragment(run_every="1s")
+def _poll_batch(store, batch_id, settings):
+    if not _batch_active(store, batch_id, store.load(batch_id)):
+        logger.info("Display inspection polling_finished batch=%s", batch_id)
+        st.rerun()  # Once: the full render no longer mounts this timed fragment.
+    _render_batch(store, batch_id, settings)
+
+
+@st.cache_data(show_spinner=False, max_entries=16)
+def _cached_exports(batch_json):
+    return export_diagnostics(json.loads(batch_json))
+
+
 def _render_batch(store, batch_id, settings):
     """Polling, opening and downloading only read stored results; never execute AI."""
     batch = store.load(batch_id)
+    if batch_work_active(batch) and (not lease_valid(batch) or any(i.get("submission_state") == "uncertain" for i in batch["items"])):
+        st.warning("Blocked: this batch has expired or has uncertain worker/submission activity. Reservations and processing claims are retained. It will not be retried automatically; safe recovery requires investigation.")
     summary = batch_summary(batch)
     done = sum(i["status"] not in ("pending", "processing", "stopped") for i in batch["items"])
     st.progress(done/len(batch["items"]), text=f"{done} of {len(batch['items'])} results recorded · {batch['status']}")
@@ -97,20 +212,26 @@ def _render_batch(store, batch_id, settings):
     if batch["status"] in ("running", "ready"):
         if st.button("Stop Before Next Image", key=f"inspection_stop_{batch_id}"):
             stop_batch(store, batch_id)
-            st.rerun(scope="fragment")
+            st.rerun()
         st.caption("Stopping preserves completed results and does not cancel an already submitted request.")
-    elif batch["status"] == "stopped" and settings is not None and batch["configuration"] == settings.configuration and any(i["status"] == "stopped" for i in batch["items"]):
-        if st.button("Resume Unchecked Images", key=f"inspection_resume_{batch_id}"):
-            resume_batch(store, batch_id)
-            _start(store, batch_id, settings, OpenAIComparisonProvider(settings))
-            st.rerun(scope="fragment")
+    elif batch["status"] == "stopped" and not _batch_active(store, batch_id, batch) and batch.get("worker_state") != "active" and not any(i["status"] == "processing" or i.get("submission_state") == "uncertain" for i in batch["items"]) and settings is not None and batch["configuration"] == settings.configuration and any(i["status"] == "stopped" for i in batch["items"]):
+        conflicting = any(other["batch_id"] != batch_id and batch_work_active(other)
+                          for other in store.batches(batch["baseline_id"], batch["side_id"]))
+        if st.button("Resume Unchecked Images", disabled=conflicting, key=f"inspection_resume_{batch_id}"):
+            try:
+                resume_batch(store, batch_id)
+            except (OSError, ValueError) as exc:
+                st.error(str(exc))
+            else:
+                _start(store, batch_id, settings, OpenAIComparisonProvider(settings))
+                st.rerun()
     if settings is not None and batch["configuration"] != settings.configuration:
         st.info("This saved batch used an older inspection mode/configuration. Its results remain historical; create a new batch for structured-map-only checking.")
     if any(i["status"] == "processing" for i in batch["items"]):
         st.caption("An in-flight or interrupted claim retains its reservation. It is never retried automatically.")
     expected = {p["position_id"]: p for p in batch["expected_positions"]}
     for item in batch["items"]:
-        if item["status"] == "match" and not item["reused"] and not item["duplicate_of"]:
+        if (item["status"] == "match" and not item["reused"] and not item["duplicate_of"] and not item.get("cache_warning")):
             continue
         label = f"{item['index']}. {item['filename']} · {item['status']}"
         if item["reused"]:
@@ -118,6 +239,8 @@ def _render_batch(store, batch_id, settings):
         if item["duplicate_of"]:
             label += " · duplicate upload"
         with st.expander(label):
+            if item.get("cache_warning"):
+                st.warning(item["cache_warning"])
             if item["duplicate_of"] or item["reused"]:
                 st.write("Identical normalized photo; not independent evidence of a separate physical display.")
             if item["error_category"]:
@@ -135,7 +258,7 @@ def _render_batch(store, batch_id, settings):
             if path.is_file():
                 st.image(str(path), caption=f"Upload {item['index']}: {item['filename']}")
     with st.expander("Recurring Inspection Diagnostics"):
-        json_text, csv_text = export_diagnostics(batch)
+        json_text, csv_text = _cached_exports(json.dumps(batch, sort_keys=True))
         st.json(dict(batch_id=batch_id, totals=summary, pricing_version=batch["pricing_version"], configuration=batch["configuration"]))
         evidence_rows = []
         for item in batch["items"]:

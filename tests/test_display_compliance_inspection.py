@@ -1,6 +1,8 @@
 """Side-photo inspection software tests. Stubs do not establish recognition accuracy."""
 from concurrent.futures import ThreadPoolExecutor
+from display_control_helpers import reviewed_structure
 from dataclasses import asdict, replace
+from datetime import datetime, timezone, timedelta
 from io import BytesIO
 import json
 import threading
@@ -10,16 +12,18 @@ from PIL import Image
 import pytest
 
 from display_compliance.baseline import prepare_baseline, ReferenceUpload
+from display_compliance.comparison_control import build_control, control_rows
 from display_compliance.models import ProductIdentity, ProductRegion
 from display_compliance.lifecycle import confirm_coverage
 from display_compliance.storage import LocalBaselineStorage
-from display_compliance.inspection_models import ComparisonResponse, PositionException, REFERENCE_MODE, PROMPT_VERSION, CHECKER_VERSION
+from display_compliance.inspection_models import ComparisonResponse, PositionException, ObservedComparison, PositionObservation, REFERENCE_MODE, PROMPT_VERSION, CHECKER_VERSION, MAX_POSITIONS
+from display_compliance import inspection_provider
 from display_compliance.inspection_provider import (
     InspectionSettings, InspectionUnavailable, InspectionProviderError, OpenAIComparisonProvider,
     MODEL, PRICING_VERSION, request_allowance, estimated_cost,
 )
 from display_compliance.inspection_service import (
-    plan_batch, create_batch, process_next, run_batch, stop_batch, resume_batch,
+    approved_context, plan_batch, create_batch, process_next, run_batch, stop_batch, resume_batch,
     batch_summary, export_diagnostics, prepare_inspection_image, inspection_key,
 )
 from display_compliance.inspection_storage import InspectionStorage
@@ -44,6 +48,7 @@ def setup(tmp_path):
         sides=[replace(b.sides[0], regions=[ProductRegion("p1", (0, 0, 40, 50), expected_product_id="product1"),
                                            ProductRegion("p2", (40, 0, 40, 50), expected_product_id="product2")])]), expected_revision=1)
     b = confirm_coverage(baselines, b, sid)
+    b = reviewed_structure(baselines, b)
     b = baselines.approve(b.baseline_id, expected_revision=b.revision)
     settings = InspectionSettings(enabled=True, api_key="stub-only-not-a-key", model=MODEL, pricing_version=PRICING_VERSION)
     return InspectionStorage(baselines), b, settings
@@ -62,7 +67,7 @@ class Stub:
             if isinstance(result, Exception):
                 raise result
             return result
-        return ComparisonResponse("match", "complete", "established", tuple(p.position_id for p in request.positions), (), (),
+        return ObservedComparison("established", tuple(PositionObservation(p.number, "Battery brand A" if p.number == 1 else "Gift card brand A", {"pack_count": "4"} if p.number == 1 else {"denomination": "$25"}, "observed") for p in request.positions),
                                   dict(input=1000, cached_input=0, output=100, reasoning=0), "stub-request")
 
 
@@ -93,7 +98,9 @@ def test_match_compact_context_and_baseline_immutable(setup):
     assert result["submitted_image_count"] == 1 and result["crop_count"] == 0
     assert batch_summary(saved)["message"] == "All 1 images match the approved Front layout."
     assert metadata_path.read_bytes() == original and store.baselines.load_baseline(b.baseline_id) == b
-    request, = provider.calls
+    neutral, = provider.calls
+    assert not hasattr(neutral.positions[0], "name") and not hasattr(neutral.positions[0], "variants")
+    request = plan.requests[0]
     assert request.positions[1].variants == {"denomination": "$25"}
     from display_compliance.inspection_provider import comparison_prompt
     prompt = comparison_prompt(request)
@@ -101,9 +108,9 @@ def test_match_compact_context_and_baseline_immutable(setup):
     compact = json.loads(prompt.rsplit("\n", 1)[1])
     assert compact["reference_mode"] == "structured_map_only"
     assert compact["reference_dimensions"] == [120, 160]
-    assert compact["baseline_fingerprint"] == request.baseline_fingerprint
-    assert compact["positions"][0] == dict(id="p1", n=1, name="Battery brand A", v={"pack_count": "4"}, reference_xywh=[0, 0, 1/3, .3125])
-    assert "NOT guaranteed pixel locations" in prompt and "ALL IDs unresolved" in prompt
+    assert "baseline_fingerprint" not in compact
+    assert compact["positions"][0] == dict(n=1, required_attribute_keys=["pack_count"], reference_xywh=[0, 0, 1/3, .3125], row=1, column_in_row=1)
+    assert "NOT guaranteed pixel locations" in prompt and "EXACTLY ONCE" in prompt
     assert not hasattr(request, "reference")
     json_text, csv_text = export_diagnostics(saved)
     assert json.loads(json_text)["batch"]["phase"] == "recurring_side_photo_inspection"
@@ -112,11 +119,12 @@ def test_match_compact_context_and_baseline_immutable(setup):
     assert "provider_seconds" in csv_text and "stub-only-not-a-key" not in json_text
 
 
-@pytest.mark.parametrize("observed", ["Brand B instead of brand A", "$50 instead of $25", "Pack of 8 instead of 4"])
-def test_swaps_report_each_affected_position(setup, observed):
+@pytest.mark.parametrize("identity,variants", [("Battery brand B", {"pack_count": "4"}), ("Battery brand A", {"pack_count": "8"})])
+def test_swaps_report_each_affected_position(setup, identity, variants):
     store, b, settings = setup
-    response = ComparisonResponse("mismatch", "complete", "established", ("p1", "p2"), (),
-                                   (PositionException("p1", "wrong_product", observed), PositionException("p2", "wrong_product", "Swapped lane product")))
+    response = ObservedComparison("established", (
+        PositionObservation(1, identity, variants, "observed"),
+        PositionObservation(2, "Gift card brand A", {"denomination": "$50"}, "observed")))
     provider = Stub([response])
     batch = create(store, b, settings, provider)
     run_batch(store, batch["batch_id"], settings, provider)
@@ -127,17 +135,14 @@ def test_swaps_report_each_affected_position(setup, observed):
 
 def test_empty_unreadable_and_known_mismatch_remain_distinct(setup):
     store, b, settings = setup
-    response = ComparisonResponse("mismatch", "incomplete", "established", ("p1",), ("p2",),
-                                   (PositionException("p1", "empty", "Clearly vacant lane"), PositionException("p2", "unable_to_verify", "Denomination obscured")))
+    response = ObservedComparison("established", (
+        PositionObservation(1, None, {}, "empty"), PositionObservation(2, None, {}, "unable_to_verify")))
     provider = Stub([response])
     batch = create(store, b, settings, provider)
     run_batch(store, batch["batch_id"], settings, provider)
     item = store.load(batch["batch_id"])["items"][0]
     assert item["status"] == "mismatch" and item["unresolved_count"] == 1
     assert [e["kind"] for e in item["response"]["exceptions"]] == ["empty", "unable_to_verify"]
-    unable = ComparisonResponse("needs_review", "uncertain", "unavailable", (), ("p1", "p2"),
-                               tuple(PositionException(p, "unable_to_verify", "Cannot establish reliable perspective correspondence") for p in ("p1", "p2")))
-    assert unable.validate({"p1", "p2"}) == "needs_review"
 
 
 @pytest.mark.parametrize("changes", [
@@ -162,7 +167,7 @@ def test_invalid_accounting_never_passes_or_caches(setup, changes):
 def test_parser_bounds_and_duplicate_exception_ids():
     for text in ("{}", "[]", "not json", " "*64001, '{"outcome":"match","outcome":"match"}'):
         with pytest.raises(ValueError):
-            ComparisonResponse.from_json(text)
+            ObservedComparison.from_json(text)
     response = ComparisonResponse("mismatch", "complete", "established", ("p1", "p2"), (),
         (PositionException("p1", "wrong_product", "Wrong"), PositionException("p1", "empty", "Vacant")))
     with pytest.raises(ValueError):
@@ -237,8 +242,16 @@ def test_failures_do_not_erase_completed_results_or_retry_duplicates(setup):
     batch = create(store, b, settings, provider, [("same.png", photo("red")), ("same.png", photo("red"))])
     run_batch(store, batch["batch_id"], settings, provider)
     saved = store.load(batch["batch_id"])
-    assert [i["status"] for i in saved["items"]] == ["error", "skipped"] and len(provider.calls) == 1
+    assert [i["status"] for i in saved["items"]] == ["error", "pending"] and len(provider.calls) == 1
+    assert saved["items"][0]["submission_state"] == "uncertain"
+    assert saved["items"][0]["accounted_microusd"] == saved["items"][0]["reservation_microusd"] > 0
     assert "unchecked" in batch_summary(saved)["message"] and not batch_summary(saved)["message"].startswith("All")
+    with pytest.raises(ValueError, match="already active"):
+        create(store, b, settings, Stub())
+
+
+def test_failure_does_not_erase_previously_completed_result(setup):
+    store, b, settings = setup
     provider = Stub()
     batch = create(store, b, settings, provider, [("correct.png", photo("blue")), ("error.png", photo("green"))])
     first = process_next(store, batch["batch_id"], settings, provider)
@@ -246,6 +259,55 @@ def test_failures_do_not_erase_completed_results_or_retry_duplicates(setup):
     run_batch(store, batch["batch_id"], settings, provider)
     assert store.load(batch["batch_id"])["items"][0] == first
     assert store.load(batch["batch_id"])["items"][1]["status"] == "error"
+
+
+def test_cache_write_failure_keeps_result_usage_and_cost_in_batch_ledger(setup, monkeypatch):
+    store, b, settings = setup
+    provider = Stub()
+    batch = create(store, b, settings, provider)
+
+    def fail_cache(*args, **kwargs):
+        raise OSError("cache unavailable")
+
+    monkeypatch.setattr(store, "cache", fail_cache)
+    result = process_next(store, batch["batch_id"], settings, provider)
+
+    saved_item = store.load(batch["batch_id"])["items"][0]
+    assert len(provider.calls) == 1
+    assert result["status"] == saved_item["status"] == "match"
+    assert result["cache_warning"] in saved_item["cache_warning"]
+    assert saved_item["response"] is not None
+    assert saved_item["usage"] == dict(input=1000, cached_input=0, output=100, reasoning=0)
+    assert saved_item["estimated_cost_microusd"] == estimated_cost(saved_item["usage"])
+
+
+def test_first_completion_transition_records_one_lifecycle_event(setup):
+    store, b, settings = setup
+    provider = Stub()
+    batch = create(store, b, settings, provider)
+
+    assert process_next(store, batch["batch_id"], settings, provider)["status"] == "match"
+    assert process_next(store, batch["batch_id"], settings, provider) is None
+
+    completed = store.load(batch["batch_id"])
+    events = [event for event in completed["lifecycle"] if event["event"] == "batch_completed"]
+    assert completed["status"] == "completed"
+    assert len(events) == 1 and events[0]["status"] == "completed"
+
+
+def test_completed_process_next_does_not_write_or_call_provider(setup, monkeypatch):
+    store, b, settings = setup
+    provider = Stub()
+    batch = create(store, b, settings, provider)
+    process_next(store, batch["batch_id"], settings, provider)
+    process_next(store, batch["batch_id"], settings, provider)
+    calls = len(provider.calls)
+    writes = []
+    monkeypatch.setattr(store, "write", lambda batch: writes.append(batch))
+
+    assert process_next(store, batch["batch_id"], settings, provider) is None
+    assert writes == []
+    assert len(provider.calls) == calls == 1
 
 
 def test_stop_resume_preserves_completed_and_never_retries_attempts(setup):
@@ -269,7 +331,7 @@ def test_atomic_concurrent_claim_and_unknown_usage_reservation(setup):
             self.calls.append(request)
             entered.set()
             assert release.wait(5)
-            return ComparisonResponse("match", "complete", "established", ("p1", "p2"), (), ())
+            return ObservedComparison("established", (PositionObservation(1, "Battery brand A", {"pack_count": "4"}, "observed"), PositionObservation(2, "Gift card brand A", {"denomination": "$25"}, "observed")))
     provider = Slow()
     batch = create(store, b, settings, provider)
     with ThreadPoolExecutor(max_workers=2) as pool:
@@ -301,7 +363,7 @@ def test_budget_exhaustion_cache_eviction_is_rechecked_before_every_request(setu
     batch = create_batch(store, plan, settings, provider)
     store.cache_path(plan.uploads[0]["cache_key"]).unlink()
     # First fresh request returns no usage, so its reservation cannot be released.
-    provider.responses = [ComparisonResponse("match", "complete", "established", ("p1", "p2"), (), ())]
+    provider.responses = [ObservedComparison("established", (PositionObservation(1, "Battery brand A", {"pack_count": "4"}, "observed"), PositionObservation(2, "Gift card brand A", {"denomination": "$25"}, "observed")))]
     calls_before = len(provider.calls)
     run_batch(store, batch["batch_id"], settings, provider)
     saved = store.load(batch["batch_id"])
@@ -330,7 +392,7 @@ def test_cache_invalidation_baseline_and_checker_configuration(setup, monkeypatc
 def test_injected_sdk_request_limits_no_retries_and_usage(setup):
     store, b, settings = setup
     calls, initialization = [], []
-    response_data = dict(outcome="match", coverage="complete", correspondence="established", checked=["p1", "p2"], unresolved=[], exceptions=[])
+    response_data = dict(correspondence="established", observations=[dict(number=1, identity="Battery brand A", variants=[dict(key="pack_count", value="4")], state="observed"), dict(number=2, identity="Gift card brand A", variants=[dict(key="denomination", value="$25")], state="observed")])
     def create_response(**kwargs):
         calls.append(kwargs)
         return SimpleNamespace(status="completed", output_text=json.dumps(response_data), _request_id="test-id",
@@ -356,6 +418,21 @@ def test_injected_sdk_request_limits_no_retries_and_usage(setup):
     assert item["provider_request_id"] == "test-id" and batch["execution_kind"] == "mock"
 
 
+def test_local_prompt_failure_precedes_client_creation(setup, monkeypatch):
+    store, b, settings = setup
+    plan = plan_batch(store, b.baseline_id, b.sides[0].side_id, [("new.png", photo("red"))], settings, Stub())
+    factory_calls = []
+    provider = OpenAIComparisonProvider(settings, client_factory=lambda **kwargs: factory_calls.append(kwargs))
+
+    def invalid_prompt(request):
+        raise InspectionUnavailable("Invalid local prompt context.")
+
+    monkeypatch.setattr(inspection_provider, "comparison_prompt", invalid_prompt)
+    with pytest.raises(InspectionUnavailable, match="Invalid local prompt context"):
+        provider.compare(plan.requests[0].neutral())
+    assert not factory_calls
+
+
 def test_map_only_never_reads_baseline_imagery_or_generates_baseline(setup, monkeypatch):
     from display_compliance import automatic_mapping, lifecycle
     store, b, settings = setup
@@ -378,6 +455,8 @@ def test_allowance_counts_only_production_and_actual_map_context(setup):
     plan = plan_batch(store, b.baseline_id, b.sides[0].side_id, [("new.png", photo("red"))], settings, provider)
     request = plan.requests[0]
     allowance = request_allowance(request, settings)
+    neutral_allowance = request_allowance(request.neutral(), settings)
+    assert neutral_allowance["required_observation_token_floor"] == allowance["required_observation_token_floor"]
     assert allowance["reference_mode"] == "structured_map_only"
     assert allowance["reference_image_count"] == 0 and allowance["production_image_count"] == 1
     assert allowance["image_patch_counts"] == [20]  # ceil(120/32)*ceil(160/32)
@@ -387,6 +466,53 @@ def test_allowance_counts_only_production_and_actual_map_context(setup):
     # Reference layout dimensions are metadata, never image-token charges.
     larger_layout = replace(request, reference_dimensions=(3024, 4032))
     assert request_allowance(larger_layout, settings)["image_token_upper_bound"] == 24
+
+
+def test_allowance_floor_ignores_retained_optional_variants(setup):
+    store, b, settings = setup
+    side = b.sides[0]
+    products = [
+        replace(product, attributes={**product.attributes, "promo_text": "Optional seasonal line"})
+        if product.product_id == "product1" else product
+        for product in b.products
+    ]
+    expanded = replace(b, products=products)
+    expanded_side = expanded.sides[0]
+    rows, _ = control_rows(expanded, expanded_side)
+    control = build_control(expanded, expanded_side, rows, numbering_acknowledged=True)
+    expanded = replace(expanded, sides=[
+        replace(candidate, comparison_control=control) if candidate.side_id == side.side_id else candidate
+        for candidate in expanded.sides
+    ])
+
+    class BaselineReader:
+        def load_baseline(self, baseline_id):
+            return expanded
+
+    _, _, positions, _ = approved_context(BaselineReader(), b.baseline_id, side.side_id)
+    plan = plan_batch(store, b.baseline_id, side.side_id, [("new.png", photo("red"))], settings, Stub())
+    request = replace(plan.requests[0], positions=positions)
+    assert any("promo_text" in position["variants"] for position in control["positions"])
+    assert request.positions[0].variants == {"pack_count": "4"}
+    assert request_allowance(request, settings)["required_observation_token_floor"] == 128
+
+
+@pytest.mark.parametrize("number", [0, MAX_POSITIONS + 1])
+def test_comparison_request_rejects_out_of_range_position_numbers(setup, number):
+    store, b, settings = setup
+    request = plan_batch(store, b.baseline_id, b.sides[0].side_id, [("new.png", photo("red"))], settings, Stub()).requests[0]
+    with pytest.raises(ValueError, match=f"unique integers from 1 to {MAX_POSITIONS}"):
+        replace(request, positions=(replace(request.positions[0], number=number), request.positions[1]))
+
+
+def test_neutral_conversion_rejects_invalid_slot_attributes(setup):
+    store, b, settings = setup
+    request = plan_batch(store, b.baseline_id, b.sides[0].side_id, [("new.png", photo("red"))], settings, Stub()).requests[0]
+    invalid_position = replace(request.positions[0], variants={"x" * 81: "value"})
+    invalid_request = replace(request, positions=(invalid_position, request.positions[1]))
+
+    with pytest.raises(ValueError, match="attribute keys exceed schema limits"):
+        invalid_request.neutral()
 
 
 @pytest.mark.parametrize("field,value", [
@@ -419,7 +545,7 @@ def test_indistinguishable_saved_locations_block_before_paid_work(setup):
     data = json.loads(path.read_text())
     data["sides"][0]["regions"][1]["bbox"] = data["sides"][0]["regions"][0]["bbox"]
     path.write_text(json.dumps(data))
-    with pytest.raises(ValueError, match="indistinguishable"):
+    with pytest.raises(ValueError, match="control is stale"):
         create(store, b, settings, provider)
     assert not provider.calls
 
@@ -482,6 +608,110 @@ def test_stop_during_request_keeps_inflight_result_and_does_not_start_next(setup
         future.result(5)
     saved = store.load(batch["batch_id"])
     assert [i["status"] for i in saved["items"]] == ["match", "stopped"] and len(provider.calls) == 1
+
+
+def test_same_side_batch_creation_is_serialized_across_concurrent_sessions(setup):
+    store, b, settings = setup
+    provider = Stub()
+    plans = [
+        plan_batch(store, b.baseline_id, b.sides[0].side_id, [(f"{color}.png", photo(color))], settings, provider)
+        for color in ("red", "blue")
+    ]
+    gate = threading.Barrier(2)
+
+    def start(plan):
+        gate.wait(5)
+        try:
+            return create_batch(store, plan, settings, provider)
+        except ValueError as exc:
+            return exc
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        results = list(pool.map(start, plans))
+    created = [result for result in results if isinstance(result, dict)]
+    blocked = [result for result in results if isinstance(result, ValueError)]
+    assert len(created) == len(blocked) == 1
+    assert "already active" in str(blocked[0])
+    assert len(store.batches(b.baseline_id, b.sides[0].side_id)) == 1
+    assert not provider.calls
+
+
+def test_completed_and_interrupted_batches_allow_explicit_new_test(setup):
+    store, b, settings = setup
+    provider = Stub()
+    first = create(store, b, settings, provider, [("first.png", photo("red"))])
+    run_batch(store, first["batch_id"], settings, provider)
+    assert store.load(first["batch_id"])["status"] == "completed"
+    second = create(store, b, settings, provider, [("second.png", photo("blue"))])
+    interrupted = store.load(second["batch_id"])
+    interrupted["status"] = "worker_interrupted"
+    interrupted["worker_state"] = "idle"
+    store.write(interrupted)
+    third = create(store, b, settings, provider, [("third.png", photo("green"))])
+    assert len({first["batch_id"], second["batch_id"], third["batch_id"]}) == 3
+
+
+def test_stopped_idle_batch_allows_new_test_but_retains_resume_record(setup):
+    store, b, settings = setup
+    provider = Stub()
+    stopped = create(store, b, settings, provider)
+    ledger = store.load(stopped["batch_id"])
+    ledger["status"] = "stopped"
+    ledger["worker_state"] = "idle"
+    ledger["items"][0]["status"] = "stopped"
+    store.write(ledger)
+    new_batch = create(store, b, settings, provider, [("fresh.png", photo("blue"))])
+    assert new_batch["batch_id"] != stopped["batch_id"]
+    assert store.load(stopped["batch_id"])["items"][0]["status"] == "stopped"
+
+
+def test_expired_unknown_claim_blocks_replacement_and_preserves_reservation(setup):
+    store, b, settings = setup
+    provider = Stub()
+    batch = create(store, b, settings, provider)
+    ledger = store.load(batch["batch_id"])
+    ledger["status"] = "running"
+    ledger["worker_state"] = "active"
+    ledger["worker_deadline"] = (datetime.now(timezone.utc)-timedelta(seconds=1)).isoformat()
+    ledger["items"][0].update(status="processing", reservation_microusd=318000,
+                              accounted_microusd=318000, usage_unknown=True)
+    store.write(ledger)
+    with pytest.raises(ValueError, match="already active"):
+        create(store, b, settings, provider, [("explicit-new.png", photo("blue"))])
+    preserved = store.load(batch["batch_id"])
+    assert preserved["items"][0]["status"] == "processing"
+    assert preserved["items"][0]["reservation_microusd"] == 318000
+    assert preserved["items"][0]["accounted_microusd"] == 318000
+    assert preserved["items"][0]["usage_unknown"] is True
+    assert not provider.calls
+
+
+def test_active_batch_disables_check_images_with_explanation(setup, monkeypatch):
+    from streamlit.testing.v1 import AppTest
+    from display_compliance import page, inspection_page
+
+    store, b, settings = setup
+    provider = Stub()
+    create(store, b, settings, provider)
+    monkeypatch.setattr(page, "LocalBaselineStorage", lambda: store.baselines)
+    monkeypatch.setattr(inspection_page.InspectionSettings, "from_server", lambda secrets: settings)
+    monkeypatch.setattr(inspection_page, "OpenAIComparisonProvider", lambda settings: provider)
+    def fake_uploader(label, *args, **kwargs):
+        if label == "Production photos":
+            return [SimpleNamespace(name="new.png", getvalue=lambda: photo("blue"))]
+        return None
+    monkeypatch.setattr(inspection_page.st, "file_uploader", fake_uploader)
+    monkeypatch.setattr(
+        inspection_page,
+        "plan_batch",
+        lambda *args, **kwargs: SimpleNamespace(projected_microusd=0, reuse_count=0),
+    )
+    app = AppTest.from_string("from display_compliance.page import render_display_compliance_view\nrender_display_compliance_view()", default_timeout=30).run()
+    app.selectbox(key="display_compliance_selected_baseline_id").select(b.baseline_id).run()
+    app.selectbox(key=f"inspection_side_{b.baseline_id}").select(b.sides[0].side_id).run()
+    assert not app.exception
+    assert app.button(key=f"inspection_check_{b.baseline_id}_{b.revision}_{b.sides[0].side_id}").disabled
+    assert any("active" in element.value.lower() for element in app.info)
 
 
 def test_ui_open_rerun_results_downloads_do_not_execute(setup, monkeypatch):

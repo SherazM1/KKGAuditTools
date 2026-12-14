@@ -1,4 +1,5 @@
 """False-pass regressions with explicit observed evidence, not real-photo accuracy tests."""
+from display_control_helpers import reviewed_structure
 from dataclasses import asdict, replace
 from io import BytesIO
 import base64
@@ -10,7 +11,7 @@ import pytest
 
 from display_compliance.baseline import ReferenceUpload, prepare_baseline
 from display_compliance.comparison import inspect_image
-from display_compliance.inspection_evidence import compare_observations, evidence_comparison, layout_context
+from display_compliance.inspection_evidence import compare_observations, evidence_comparison, layout_context, reviewed_layout
 from display_compliance.inspection_models import (
     ExpectedPosition, ComparisonRequest, ComparisonResponse, PositionObservation, ObservedComparison,
     PROMPT_VERSION, SCHEMA_VERSION, CHECKER_VERSION, REFERENCE_MODE,
@@ -41,7 +42,7 @@ def positions():
             name, variants = "Fortnite", {"denomination": "$15–$150"}
         elif n == 22:
             name, variants = "Pokémon GO", {"denomination": "$25", "PokéCoins": "3,300"}
-        slots.append(ExpectedPosition(f"stable-slot-{n}", n, name, variants, ((col*90+10)/400, (row*90+10)/600, 70/400, 70/600)))
+        slots.append(ExpectedPosition(f"stable-slot-{n}", n, name, variants, ((col*90+10)/400, (row*90+10)/600, 70/400, 70/600), row+1, col+1))
     return tuple(slots)
 
 
@@ -88,10 +89,78 @@ def test_regular_geometry_provides_18_and_22_addresses_without_fixed_grid(positi
     assert [p.number for p in irregular_rows] == [1, 2, 5, 6, 7]
 
 
+def test_reviewed_layout_rejects_empty_positions():
+    layout = reviewed_layout(())
+    assert layout["requires_review"]
+    assert layout["rows"] == [] and layout["addresses"] == {}
+    assert layout["reasons"] == ["Saved structural assignments are empty"]
+
+
+@pytest.mark.parametrize(
+    "positions,reason",
+    [
+        (
+            (
+                ExpectedPosition("first", 1, "A", {}, (.1, .1, .2, .2), 1, 1),
+                ExpectedPosition("duplicate-number", 1, "B", {}, (.3, .1, .2, .2), 1, 2),
+            ),
+            "Missing/duplicate saved position number",
+        ),
+        (
+            (
+                ExpectedPosition("first", 1, "A", {}, (.1, .1, .2, .2), 1, 1),
+                ExpectedPosition("duplicate-address", 2, "B", {}, (.3, .1, .2, .2), 1, 1),
+            ),
+            "Missing/duplicate saved structural assignment",
+        ),
+        (
+            (
+                ExpectedPosition("first", 1, "A", {}, (.1, .1, .2, .2), 1, 1),
+                ExpectedPosition("skipped-group", 2, "B", {}, (.3, .1, .2, .2), 3, 1),
+            ),
+            "Saved groups must be contiguous starting at 1",
+        ),
+        (
+            (
+                ExpectedPosition("first", 1, "A", {}, (.1, .1, .2, .2), 1, 1),
+                ExpectedPosition("skipped-lane", 2, "B", {}, (.3, .1, .2, .2), 1, 3),
+            ),
+            "Group 1: saved lanes must be contiguous starting at 1",
+        ),
+    ],
+)
+def test_reviewed_layout_rejects_invalid_saved_assignments(positions, reason):
+    layout = reviewed_layout(positions)
+    assert layout["requires_review"]
+    assert layout["rows"] == [] and layout["addresses"] == {}
+    assert layout["reasons"] == [reason]
+
+
+def test_reviewed_layout_keeps_unequal_rows_and_preserved_position_numbers():
+    positions = (
+        ExpectedPosition("second-row", 7, "C", {}, (.1, .8, .2, .1), 2, 1),
+        ExpectedPosition("first-row-right", 2, "B", {}, (.8, .1, .1, .2), 1, 2),
+        ExpectedPosition("first-row-left", 5, "A", {}, (.1, .1, .2, .2), 1, 1),
+    )
+
+    layout = reviewed_layout(positions)
+
+    assert layout["kind"] == "reviewed_groups"
+    assert not layout["requires_review"]
+    assert layout["rows"] == [[5, 2], [7]]
+    assert layout["row_count"] == 2
+    assert layout["columns_per_row"] == [2, 1]
+    assert layout["addresses"] == {
+        7: {"row": 2, "column_in_row": 1},
+        2: {"row": 1, "column_in_row": 2},
+        5: {"row": 1, "column_in_row": 1},
+    }
+
+
 def test_ambiguous_layout_or_correspondence_prevents_pass(positions):
     overlapping = (replace(positions[0], reference_box=(.1, .1, .2, .2)), replace(positions[1], reference_box=(.2, .2, .2, .2)))
     assert layout_context(overlapping)["requires_review"]
-    assert compare_observations(overlapping, clean_observations(overlapping)).outcome == "needs_review"
+    assert compare_observations(tuple(replace(p, group=0, lane=0) for p in overlapping), clean_observations(overlapping)).outcome == "needs_review"
     for correspondence in ("uncertain", "unavailable"):
         result = compare_observations(positions, replace(clean_observations(positions), correspondence=correspondence))
         assert result.outcome == "needs_review" and len(result.unresolved) == 24
@@ -101,7 +170,7 @@ def test_ambiguous_layout_or_correspondence_prevents_pass(positions):
     ("$25", "$50"), ("4", "8"), ("AA", "AAA"), ("Holiday", "Everyday"),
 ])
 def test_material_variants_remain_discrepancies(expected, observed):
-    p = ExpectedPosition("stable", 1, "Same brand", {"required_variant": expected}, (.1, .1, .2, .2))
+    p = ExpectedPosition("stable", 1, "Same brand", {"required_variant": expected}, (.1, .1, .2, .2), 1, 1)
     evidence = ObservedComparison("established", (PositionObservation(1, "Same brand", {"required_variant": observed}, "observed"),))
     assert compare_observations((p,), evidence).exceptions[0].kind == "wrong_product"
 
@@ -147,7 +216,7 @@ def test_old_all_checked_shortcut_cannot_parse_or_reach_a_pass(positions):
     old = dict(outcome="match", coverage="complete", correspondence="established", checked=[p.position_id for p in positions], unresolved=[], exceptions=[])
     with pytest.raises(ValueError, match="observed evidence"):
         ObservedComparison.from_json(json.dumps(old))
-    request = ComparisonRequest("b", 4, "f"*64, "front", positions, (400, 600), prepare_inspection_image(image_bytes("red"), 1536), {})
+    request = ComparisonRequest("b", 4, "f"*64, "front", positions, (400, 600), prepare_inspection_image(image_bytes("red"), 1536), {}, control_fingerprint="c"*64)
     provider = SimpleNamespace(compare=lambda request: ComparisonResponse("match", "complete", "established", tuple(p.position_id for p in positions), (), ()))
     with pytest.raises(ValueError, match="observed evidence"):
         inspect_image(request=request, provider=provider)
@@ -169,6 +238,7 @@ def test_pair_wire_payload_saved_evidence_cache_invalidation_and_no_generation(t
         products.append(ProductIdentity(pid, p.name, p.variants, "manual", True, sid, p.position_id))
     b = baselines.save_draft_update(replace(b, revision=2, products=products, sides=[replace(b.sides[0], regions=regions)]), expected_revision=1)
     b = confirm_coverage(baselines, b, sid)
+    b = reviewed_structure(baselines, b)
     b = baselines.approve(b.baseline_id, expected_revision=b.revision)
     before = (tmp_path/b.baseline_id/"baseline.json").read_bytes()
     forbidden = lambda *a, **kw: pytest.fail("Inspection read reference imagery or called baseline generation")

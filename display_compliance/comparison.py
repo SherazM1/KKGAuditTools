@@ -10,7 +10,7 @@ from .inspection_evidence import compare_observations
 
 def inspect_image(*, request: ComparisonRequest, provider: ComparisonProvider) -> ComparisonResponse:
     request.validate_layout()
-    result = provider.compare(request)
+    result = provider.compare(request.neutral())
     if not isinstance(result, ObservedComparison):
         raise ValueError("Per-position observed evidence is required; unsupported overall match assertion.")
     try:

@@ -3,3 +3,7 @@
 .env
 __pycache__/
 *.pyc
+display_compliance/inspection.example.toml
+data/display_compliance/baselines/*
+!data/display_compliance/baselines/.gitkeep
+/analysis_rendered/

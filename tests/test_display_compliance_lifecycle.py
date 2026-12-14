@@ -1,4 +1,5 @@
 """Focused baseline lifecycle and recognition contract acceptance checks."""
+from display_control_helpers import reviewed_structure
 from dataclasses import replace
 from io import BytesIO
 import json
@@ -42,6 +43,7 @@ def test_complete_flow_and_stale_guards(draft):
     with pytest.raises(ValueError, match="coverage"):
         store.approve(b.baseline_id, expected_revision=b.revision)
     b = confirm_coverage(store, b, b.sides[0].side_id)
+    b = reviewed_structure(store, b)
     approved = store.approve(b.baseline_id, expected_revision=b.revision)
     assert store.load_baseline(b.baseline_id) == approved
     with pytest.raises(ValueError):
@@ -135,6 +137,7 @@ def test_page_reopens_without_provider_calls(draft, monkeypatch):
     b = save_product_review(store, b, sid, "peg-1", "Actual battery", {}, False)
     b = save_product_review(store, b, sid, "peg-1", "Actual battery", {}, True)
     b = confirm_coverage(store, b, b.sides[0].side_id)
+    b = reviewed_structure(store, b)
     b = store.approve(b.baseline_id, expected_revision=b.revision)
     app.run()
     assert not app.exception
@@ -157,6 +160,7 @@ def test_multiside_required_and_manual_approval(tmp_path):
     b = save_product_review(store, b, b.sides[1].side_id, "same-local-id", "Back product", {}, True)
     for side in b.sides:
         b = confirm_coverage(store, b, side.side_id)
+    b = reviewed_structure(store, b)
     assert store.approve(b.baseline_id, expected_revision=b.revision).status == "approved"
 
 @pytest.mark.parametrize("changes", [dict(side_id=12), dict(reference="image"), dict(fingerprint="bad"), dict(positions=()), dict(positions=(ProductRegion("p", (0, 0, 0, 1)),))])

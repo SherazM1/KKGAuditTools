@@ -36,7 +36,7 @@ def invalidate_changed_reviews(current: DisplayBaseline, updated: DisplayBaselin
             and (p.name != old_products[p.product_id].name or p.attributes != old_products[p.product_id].attributes)
             for p in updated.products
         )
-        if previous and (geometry(previous) != geometry(side) or identity_changed):
+        if previous and (geometry(previous) != geometry(side) or identity_changed or previous.comparison_control != side.comparison_control):
             provenance = dict(side.mapping_provenance)
             # A newly accepted generated map carries its own key. Existing keys
             # become stale on manual edits; never reuse them for a different map.
@@ -47,24 +47,34 @@ def invalidate_changed_reviews(current: DisplayBaseline, updated: DisplayBaselin
                            mapping_status=side.mapping_status if new_generation else "unreviewed",
                            mapping_provenance=provenance)
         sides.append(side)
+    # Keep the prior control as a visible draft proposal, but its fingerprint
+    # must revalidate against current products/geometry before any approval.
     return replace(updated, products=products, sides=sides)
 
 
 def validate_approval(baseline: DisplayBaseline) -> None:
+    from .comparison_control import validate_control
     if not baseline.sides:
         raise ValueError("Approval requires at least one side.")
     products = {p.product_id: p for p in baseline.products}
+    errors = []
     for side in baseline.sides:
         if not side.coverage_confirmed or side.mapping_status != "human_reviewed":
-            raise ValueError("Confirm complete front-facing lane coverage on every side before approval.")
+            errors.append(f"{side.name}: physical coverage is not confirmed")
+        try:
+            validate_control(baseline, side)
+        except ValueError as exc:
+            errors.append(str(exc))
         if not side.regions:
-            raise ValueError("Every side needs a valid position.")
-        for region in side.regions:
+            errors.append(f"{side.name}: at least one valid position is required")
+        for number, region in enumerate(side.regions, 1):
             if not region.required_occupied:
                 continue
             p = products.get(region.expected_product_id)
             if not p or not p.confirmed or not p.name.strip() or p.source == "mock" or p.unresolved or (p.reference_side_id, p.reference_region_id) != (side.side_id, region.region_id):
-                raise ValueError("Every required position needs a human-confirmed actual product.")
+                errors.append(f"{side.name} position {number}: a confirmed actual product and valid association are required")
+    if errors:
+        raise ValueError("; ".join(errors))
 
 
 def recognition_key(side: DisplaySide, provider: RecognitionProvider) -> str:

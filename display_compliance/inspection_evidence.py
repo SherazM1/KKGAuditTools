@@ -83,11 +83,11 @@ def evidence_comparison(expected, observed, *, known_identities=()):
 
 def compare_observations(positions, evidence: ObservedComparison):
     evidence.validate(positions)
-    layout = layout_context(positions)
+    layout = reviewed_layout(positions)
     located = evidence.correspondence == "established" and not layout["requires_review"]
     observations = {o.number: o for o in evidence.observations}
     known_names = [p.name for p in positions]
-    checked, unresolved, exceptions = [], [], []
+    checked, unresolved, exceptions, reasons = [], [], [], {}
     for expected in positions:
         observed = observations[expected.number]
         issues, missing = [], []
@@ -117,8 +117,8 @@ def compare_observations(positions, evidence: ObservedComparison):
                     issues.append(f"{key}: {values[normalize_key(key)]}")
                 elif result == "review":
                     missing.append(f"{key} missing/unverified")
-            if set(values)-{normalize_key(k) for k in expected.variants}:
-                missing.append("Additional observed variant evidence has no approved comparison value")
+            # Only the explicitly reviewed required attributes affect conformity.
+            # Incidental/promotional fields remain evidence but are not mandatory.
         if issues:
             checked.append(expected.position_id)
             exceptions.append(PositionException(expected.position_id, "wrong_product", "; ".join(issues)[:240]))
@@ -127,9 +127,81 @@ def compare_observations(positions, evidence: ObservedComparison):
             exceptions.append(PositionException(expected.position_id, "unable_to_verify", "; ".join(missing)[:240]))
         else:
             checked.append(expected.position_id)
+        if issues or missing:
+            reasons[str(expected.number)] = issues+missing
     outcome = "mismatch" if any(e.kind != "unable_to_verify" for e in exceptions) else "needs_review" if unresolved else "match"
     correspondence = evidence.correspondence if located else "uncertain" if layout["requires_review"] else evidence.correspondence
     result = ComparisonResponse(outcome, "incomplete" if unresolved else "complete", correspondence,
-                                tuple(checked), tuple(unresolved), tuple(exceptions), evidence.usage, evidence.request_id, evidence.observations)
+                                tuple(checked), tuple(unresolved), tuple(exceptions), evidence.usage, evidence.request_id, evidence.observations,
+                                evidence.correspondence, dict(saved_layout_valid=not layout["requires_review"], layout_reasons=layout.get("reasons", []),
+                                    affected_positions=[p.number for p in positions if p.position_id in unresolved or any(e.position_id == p.position_id for e in exceptions)],
+                                    comparison_reasons=reasons))
     result.validate({p.position_id for p in positions})
     return result
+
+
+def reviewed_layout(positions):
+    """Read saved addresses only; never infer rows from crop geometry."""
+    def invalid(reason):
+        return dict(
+            kind="invalid_control",
+            requires_review=True,
+            rows=[],
+            addresses={},
+            reasons=[reason],
+        )
+
+    if not positions:
+        return invalid("Saved structural assignments are empty")
+
+    addresses, groups, numbers = {}, {}, set()
+    for p in positions:
+        if (
+            type(p.number) is not int
+            or p.number < 1
+            or p.number in numbers
+        ):
+            return invalid("Missing/duplicate saved position number")
+
+        if (
+            type(p.group) is not int
+            or type(p.lane) is not int
+            or min(p.group, p.lane) < 1
+            or (p.group, p.lane) in addresses
+        ):
+            return invalid(
+                "Missing/duplicate saved structural assignment"
+            )
+
+        numbers.add(p.number)
+        addresses[(p.group, p.lane)] = p.number
+        groups.setdefault(p.group, []).append(p)
+
+    group_numbers = sorted(groups)
+    if group_numbers != list(range(1, len(groups) + 1)):
+        return invalid("Saved groups must be contiguous starting at 1")
+
+    rows = []
+    for group in group_numbers:
+        ordered = sorted(groups[group], key=lambda p: p.lane)
+        if [p.lane for p in ordered] != list(
+            range(1, len(ordered) + 1)
+        ):
+            return invalid(
+                f"Group {group}: saved lanes must be contiguous "
+                "starting at 1"
+            )
+        rows.append([p.number for p in ordered])
+
+    return dict(
+        kind="reviewed_groups",
+        requires_review=False,
+        rows=rows,
+        row_count=len(rows),
+        columns_per_row=[len(row) for row in rows],
+        addresses={
+            p.number: dict(row=p.group, column_in_row=p.lane)
+            for p in positions
+        },
+        reasons=[],
+    )

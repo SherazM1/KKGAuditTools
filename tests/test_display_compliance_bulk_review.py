@@ -1,4 +1,5 @@
 """Bulk review is a single atomic draft update, isolated by side and revision."""
+from display_control_helpers import reviewed_structure
 from dataclasses import replace
 from io import BytesIO
 
@@ -160,6 +161,7 @@ def test_stale_revisions_approved_and_baseline_side_isolation(setup):
     for side in confirmed.sides:
         confirmed = confirm_selected_saved_products(store, confirmed, side.side_id, ["p1", "p2"], acknowledged=True)
         confirmed = confirm_coverage(store, confirmed, side.side_id)
+    confirmed = reviewed_structure(store, confirmed)
     approved = store.approve(confirmed.baseline_id, expected_revision=confirmed.revision)
     for action in (
         lambda: confirm_selected_saved_products(store, approved, sid, ["p1"], acknowledged=True),

@@ -268,6 +268,8 @@ def validate_baseline(baseline: DisplayBaseline) -> None:
     for side in baseline.sides:
         if not isinstance(side, DisplaySide):
             raise BaselineValidationError("Display side has an invalid model.")
+        if side.comparison_control is not None and not isinstance(side.comparison_control, dict):
+            raise BaselineValidationError("Comparison control must be an object or absent for legacy baselines.")
         if type(side.coverage_confirmed) is not bool:
             raise BaselineValidationError("Coverage confirmation must be a boolean.")
         if type(side.mapping_status) is not str or side.mapping_status not in {"unreviewed", "proposed", "incomplete", "human_reviewed"}:
@@ -705,6 +707,42 @@ class LocalBaselineStorage:
             path = _baseline_directory(directory / "attempts", record["attempt_id"]) / "attempt.json"
             _atomic_write_bytes(path, json.dumps(record, allow_nan=False, indent=2).encode())
 
+    def approve_reviewed(self, updated: DisplayBaseline, *, expected_revision: int, approve: bool = True) -> DisplayBaseline:
+        """Save explicitly reviewed identities/control and approval in one guarded transition."""
+        from .lifecycle import validate_approval
+        if type(expected_revision) is not int or expected_revision < 1:
+            raise ValueError("Expected revision must be a positive integer.")
+        if type(updated.revision) is not int:
+            raise ValueError("Updated revision must be an integer.")
+        if type(approve) is not bool:
+            raise ValueError("Approval mode must be an explicit boolean.")
+        with _baseline_lock(self.root, updated.baseline_id):
+            current = self.load_baseline(updated.baseline_id)
+            if current.revision != expected_revision:
+                raise StaleBaselineRevisionError("Reload before approving a stale reviewed control.")
+            if current.status != "draft" or updated.status != ("approved" if approve else "draft") or updated.revision != current.revision+1:
+                raise ValueError("Only the next revision of a draft can be approved.")
+            self._validate_immutable_references(current, updated)
+            if current.schema_version != updated.schema_version:
+                raise ValueError("Reviewed updates cannot change the baseline schema version.")
+            old = {p.product_id: p for p in current.products}
+            if len(old) != len(updated.products) or any(p.product_id not in old or (p.reference_side_id, p.reference_region_id) != (old[p.product_id].reference_side_id, old[p.product_id].reference_region_id) for p in updated.products):
+                raise ValueError("Reviewed approval cannot change product/position associations.")
+            if any(a.regions != b.regions for a, b in zip(current.sides, updated.sides)):
+                raise ValueError("Save geometry edits before approving the reviewed control.")
+            validate_baseline(updated)
+            if approve:
+                validate_approval(updated)
+            else:
+                from .comparison_control import validate_control
+                for side in updated.sides:
+                    if side.coverage_confirmed:
+                        validate_control(updated, side)
+                        if any(not p.confirmed for p in updated.products if p.reference_side_id == side.side_id):
+                            raise ValueError("Reviewed side products require confirmation.")
+            _write_baseline_metadata(_baseline_directory(self.root, updated.baseline_id)/"baseline.json", updated)
+            return updated
+
     def load_attempts(self, baseline_id: str) -> list[dict]:
         directory = _baseline_directory(self.root, baseline_id)
         return [json.loads(path.read_text()) for path in sorted(directory.glob("attempts/*/attempt.json"))]
@@ -921,6 +959,7 @@ def _section_from_dict(value: object) -> DisplaySection:
 def _side_from_dict(value: object) -> DisplaySide:
     side = _object(value, "Display side")
     return DisplaySide(
+        comparison_control=side.get("comparison_control"),
         coverage_confirmed=side.get("coverage_confirmed", False),
         mapping_status=_string(side.get("mapping_status", "unreviewed"), "Mapping status"),
         mapping_warnings=tuple(_sequence(side.get("mapping_warnings", []), "Mapping warnings")),
@@ -1006,6 +1045,7 @@ def baseline_from_dict(payload: dict[str, object]) -> DisplayBaseline:
     )
 
     baseline = DisplayBaseline(
+        predecessor=payload.get("predecessor"),
         baseline_id=_string(payload.get("baseline_id"), "Baseline ID"),
         name=_string(payload.get("name"), "Baseline name"),
         reference_filename=_string(

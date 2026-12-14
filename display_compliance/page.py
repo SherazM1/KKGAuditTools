@@ -888,6 +888,9 @@ def render_display_compliance_view() -> None:
         baseline.baseline_id: baseline
         for baseline in saved_baselines
     }
+    pending_selection = st.session_state.pop("display_compliance_pending_selection", None)
+    if pending_selection in baseline_options:
+        st.session_state[_SELECTED_BASELINE_KEY] = pending_selection
     _sanitize_selected_baseline_state(baseline_options)
 
     if not saved_baselines:
@@ -940,7 +943,9 @@ def render_display_compliance_view() -> None:
                 baseline=baseline,
                 side_id=selected_side_id,
             )
-        _render_product_review(storage, baseline, selected_side_id)
+        with st.expander("Individual and bulk product review (optional)"):
+            _render_product_review(storage, baseline, selected_side_id)
+        _render_control_review(storage, baseline, selected_side_id)
         if baseline.status == "approved":
             from .inspection_page import render_inspection_section
             render_inspection_section(storage, baseline)
@@ -967,6 +972,11 @@ def _proposal_attempt(storage, baseline, side, provider, work):
     from .segmentation import RegionDetectionConfig
     config = asdict(RegionDetectionConfig()) if provider == "classical-cv" else {"configuration": "existing_local_sam2_defaults", "resolved_model": "see provider_diagnostics"}
     return run_attempt(storage, baseline, side, "local_position_proposal", provider, "1", config, work)
+
+
+def _render_control_review(storage, baseline, side_id):
+    from .control_page import render_control_review
+    render_control_review(storage, baseline, side_id)
 
 
 def _render_product_review(storage, baseline, side_id):
@@ -1023,26 +1033,10 @@ def _render_product_review(storage, baseline, side_id):
                 st.rerun()
         if not readonly:
             _render_bulk_review(storage, baseline, side_id, context, labels, workspace)
-    if not readonly:
-        from .lifecycle import confirm_coverage
-        st.subheader("Review Mapping Coverage")
-        st.write("Inspect the entire reference, including areas with no box. Confirm every front-facing product lane is mapped, one box per lane rather than per package behind it; exclude storage compartments, background, and shelf gaps. Confirm expected products and relevant variants are correct.")
-        checked = st.checkbox("I have checked all lanes, exclusions, products, and variants on this side", value=side.coverage_confirmed, key=f"coverage_{context}")
-        if st.button("Save Coverage Confirmation", disabled=not checked, key=f"save_coverage_{context}"):
-            try:
-                confirm_coverage(storage, baseline, side_id)
-            except (OSError, ValueError) as exc:
-                st.error(str(exc))
-            else:
-                st.rerun()
-    st.caption("Coverage confirmed by a person" if side.coverage_confirmed else "Coverage is unconfirmed; a nonempty map does not prove completeness.")
-    if not readonly and st.button("Approve Baseline", key=f"approve_{context}"):
-        try:
-            storage.approve(baseline.baseline_id, expected_revision=baseline.revision)
-        except (OSError, ValueError) as exc:
-            st.error(str(exc))
-        else:
-            st.rerun()
+    st.caption(
+        "Use the main layout review below to acknowledge coverage "
+        "and approve the saved comparison control."
+    )
     with st.expander("Baseline Setup Diagnostics"):
         records = storage.load_attempts(baseline.baseline_id)
         st.caption("One-time baseline setup. Paid-provider usage is recorded when reported; unavailable cost or usage stays unknown. Mock/local external API cost is zero by definition. No recurring inspection cost projection.")
@@ -1082,7 +1076,11 @@ def _render_bulk_review(storage, baseline, side_id, context, labels, workspace):
     from .bulk_review import ReviewEdit, selected_issues, save_selected_reviews, confirm_selected_saved_products
 
     st.subheader("Bulk Product Review")
-    st.caption("Edit products using Review Position above; pending edits are retained as you switch positions. Saving does not confirm products. Coverage and baseline approval remain separate.")
+    st.caption(
+        "Edit products using Review Position above. Pending edits "
+        "are retained as you switch positions. Save or confirm a "
+        "selection here, then finish approval in the main layout review."
+    )
     selection_key, ack_key = f"bulk_select_{context}", f"bulk_ack_{context}"
     if st.button("Select All Positions", key=f"bulk_all_{context}"):
         st.session_state[selection_key] = list(labels)

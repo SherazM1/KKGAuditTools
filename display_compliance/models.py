@@ -62,6 +62,7 @@ class DisplaySide:
     mapping_status: str = "unreviewed"
     mapping_warnings: tuple[str, ...] = ()
     mapping_provenance: dict = field(default_factory=dict)
+    comparison_control: dict | None = None
 
 
 @dataclass(frozen=True)
@@ -81,6 +82,7 @@ class DisplayBaseline:
     matching_requirements: MatchingRequirements = field(default_factory=MatchingRequirements)
     products: list[ProductIdentity] = field(default_factory=list)
     sides: list[DisplaySide] = field(default_factory=list)
+    predecessor: dict | None = None
 
 
 

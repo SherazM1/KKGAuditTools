@@ -6,6 +6,8 @@ remains held. This is a single shared-filesystem deployment, not a distributed
 quota service. Independent batches have independently authorized allowances.
 """
 import json
+from contextlib import contextmanager
+from hashlib import sha256
 from pathlib import Path
 
 from .storage import _atomic_write_bytes, _baseline_directory, _baseline_lock
@@ -22,6 +24,38 @@ class InspectionStorage:
     def lock(self, batch_id):
         _baseline_directory(self.root / "batches", batch_id)
         return _baseline_lock(self.root, batch_id)
+
+    def start_lock(self, baseline_id, side_id):
+        key = sha256(f"{baseline_id}\0{side_id}".encode()).hexdigest()
+        return _baseline_lock(self.root, f"active-{key}")
+
+    def owner_path(self, baseline_id, side_id):
+        key = sha256(f"{baseline_id}\0{side_id}".encode()).hexdigest()
+        return self.root / "owners" / f"{key}.json"
+
+    def owner(self, baseline_id, side_id):
+        try:
+            return json.loads(self.owner_path(baseline_id, side_id).read_text(encoding="utf-8"))
+        except FileNotFoundError:
+            return None
+
+    def assign_owner(self, batch):
+        # Caller holds the side lock. Never derive ownership from a deadline.
+        _atomic_write_bytes(self.owner_path(batch["baseline_id"], batch["side_id"]),
+                            json.dumps(dict(batch_id=batch["batch_id"], token=batch["ownership_token"])).encode())
+
+    def owns(self, batch, token):
+        return bool(token) and batch.get("ownership_token") == token and self.owner(
+            batch["baseline_id"], batch["side_id"]
+        ) == dict(batch_id=batch["batch_id"], token=token)
+
+    @contextmanager
+    def execution_lock(self, batch_id):
+        saved = self.load(batch_id)
+        # All nested acquisition is side -> batch, never batch -> side.
+        with self.start_lock(saved["baseline_id"], saved["side_id"]):
+            with self.lock(batch_id):
+                yield
 
     def load(self, batch_id):
         return json.loads((self.directory(batch_id)/"batch.json").read_text(encoding="utf-8"))

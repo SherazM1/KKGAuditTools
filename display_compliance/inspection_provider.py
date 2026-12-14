@@ -14,10 +14,10 @@ import os
 
 from .inspection_models import (
     ComparisonRequest, ObservedComparison, PROMPT_VERSION, SCHEMA_VERSION, MAX_POSITIONS,
-    REFERENCE_MODE, CONFIG_VERSION,
+    REFERENCE_MODE, CONFIG_VERSION, ObservationRequest,
 )
 from .vision_provider import reported_usage
-from .inspection_evidence import layout_context
+from .inspection_evidence import reviewed_layout
 
 MODEL = "gpt-5.4-mini-2026-03-17"
 PRICING_VERSION = "openai-gpt-5.4-mini-standard-usd-2026-12-09"
@@ -121,21 +121,24 @@ def response_schema():
 
 
 def comparison_prompt(request: ComparisonRequest):
+    if isinstance(request, ComparisonRequest):
+        request = request.neutral()
     request.validate_layout()
-    layout = layout_context(request.positions)
-    compact = [dict(id=p.position_id, n=p.number, name=p.name, v=p.variants, reference_xywh=p.reference_box,
+    layout = reviewed_layout(request.positions)
+    if layout["requires_review"]:
+        raise InspectionUnavailable("Reviewed physical slot control is invalid; reapprove it before inspection.")
+    compact = [dict(n=p.number, required_attribute_keys=list(p.required_attributes), reference_xywh=p.reference_box,
                     **layout["addresses"].get(p.number, {})) for p in request.positions]
-    context = json.dumps(dict(reference_mode=request.reference_mode, baseline_id=request.baseline_id,
-                              revision=request.baseline_revision, baseline_fingerprint=request.baseline_fingerprint,
-                              side=request.side_id, reference_dimensions=request.reference_dimensions,
+    context = json.dumps(dict(reference_mode=request.reference_mode, reference_dimensions=request.reference_dimensions,
                               layout_coordinate_space="normalized_reference_xywh_top_left",
                               layout={k: v for k, v in layout.items() if k != "addresses"},
                               positions=compact), ensure_ascii=False, separators=(",", ":"))
     if len(context.encode()) > 48000:
         raise InspectionUnavailable("Approved placement context is too large for the bounded inspection request.")
     return (
-        "Compare the ONE production photo against ONLY the persisted approved structured map for the selected side. "
-        "No baseline photograph, product crop, or map image is supplied. The map below is the source of truth; "
+        "Observe the ONE production photo using ONLY the neutral reviewed physical slot structure below. "
+        "No expected products or expected variant values are supplied. Do not infer them. "
+        "No baseline photograph, product crop, or map image is supplied. The slot structure is the source of location addresses; "
         "do not depend on conversation memory or provider prompt-cache hits. "
         "Reference dimensions and normalized xywh boxes describe REFERENCE-LAYOUT locations with a top-left origin, "
         "NOT guaranteed pixel locations in this newly photographed production image. "
@@ -147,12 +150,11 @@ def comparison_prompt(request: ComparisonRequest):
         "reliable correspondence, or layout requires_review is true, return correspondence uncertain/unavailable and "
         "unable_to_verify observations. A cropped first row is not row 1 of the full layout. "
         "For EVERY numbered position report ONLY what is ACTUALLY VISIBLE AT THAT LOCATION: a short readable product/service "
-        "identity, observed relevant variants and state observed/empty/unable_to_verify. Expected names and variants "
-        "are comparison context, NEVER a source for filling observations. A product found elsewhere does not satisfy this position. "
-        "Do not search the photo for the expected name and move its location. If products trade places, record their "
-        "different observed identities at BOTH actual locations. Do not return a match assertion, checked-ID list, or explanations. "
-        "Read denomination, battery type, pack count and required design evidence independently. Use the supplied variant keys "
-        "but only readable observed values; omit unreadable keys or use null. Never copy a missing value from the approved map. "
+        "identity, observed requested attributes and state observed/empty/unable_to_verify. "
+        "Observe each location independently; a product elsewhere does not provide evidence at this position. "
+        "Do not rearrange slots to follow identities. Do not return a match assertion, checked-ID list, or explanations. "
+        "Read each requested attribute independently, including designs where requested. Use the supplied attribute keys "
+        "but only readable observed values; omit unreadable keys or use null. Never guess missing values. "
         "Use empty ONLY when the corresponding lane is clearly visible and vacant, with null identity and no variants. "
         "Obscured, cropped or unreadable positions are unable_to_verify, never empty or assumed correct. "
         "Return each map position number EXACTLY ONCE, including unknown/unreadable positions. No chain-of-thought or prose. "
@@ -162,6 +164,18 @@ def comparison_prompt(request: ComparisonRequest):
 
 def request_allowance(request, settings):
     settings.validate()
+    neutral_request = (
+        request.neutral()
+        if isinstance(request, ComparisonRequest)
+        else request
+    )
+    neutral_request.validate_layout()
+    observation_floor = sum(
+        48 + 16 * len(slot.required_attributes)
+        for slot in neutral_request.positions
+    )
+    if observation_floor > settings.output_cap:
+        raise InspectionUnavailable(f"{len(request.positions)} required position observations exceed the configured output capacity ({settings.output_cap} tokens; planning floor {observation_floor}). Explicit configuration review is required; evidence will not be truncated.")
     text_bytes = len(comparison_prompt(request).encode())+len(json.dumps(response_schema()).encode())
     patch_counts = [math.ceil(request.production.submitted_size[0]/32)*math.ceil(request.production.submitted_size[1]/32)]
     budget = 2500 if settings.detail == "high" else 10000
@@ -173,6 +187,7 @@ def request_allowance(request, settings):
     return dict(reservation_microusd=allowance, context_ceiling=CONTEXT_CEILING,
                 reference_mode=REFERENCE_MODE, production_image_count=1, reference_image_count=0,
                 required_observation_count=len(request.positions), schema_version=SCHEMA_VERSION,
+                required_observation_token_floor=observation_floor,
                 context_utf8_bytes=text_bytes, image_token_upper_bound=image_tokens, image_patch_counts=patch_counts,
                 output_token_cap=settings.output_cap, bound_version="documented-context-ceiling-v1",
                 pricing_version=PRICING_VERSION, pricing_source=PRICING_SOURCE, tokenization_source=TOKEN_SOURCE,
@@ -203,9 +218,15 @@ class OpenAIComparisonProvider:
 
     def compare(self, request):
         self.settings.validate()
+        if not isinstance(request, ObservationRequest):
+            raise InspectionUnavailable("Provider accepts neutral observation requests only.")
         request.validate_layout()
         if request.configuration != self.settings.configuration:
             raise InspectionUnavailable("Inspection provider configuration changed.")
+
+        prompt = comparison_prompt(request)
+        schema = response_schema()
+
         factory = self.client_factory
         if factory is None:
             from openai import OpenAI
@@ -217,8 +238,23 @@ class OpenAIComparisonProvider:
                            image_url="data:image/jpeg;base64,"+base64.b64encode(request.production.submitted).decode())]
             result = client.responses.create(model=self.settings.model, store=False, service_tier="default",
                 reasoning={"effort": "none"}, max_output_tokens=self.settings.output_cap,
-                input=[dict(role="user", content=[dict(type="input_text", text=comparison_prompt(request))]+images)],
-                text=dict(format=dict(type="json_schema", name="side_inspection", strict=True, schema=response_schema())))
+                input=[
+                    dict(
+                        role="user",
+                        content=[
+                            dict(type="input_text", text=prompt),
+                            *images,
+                        ],
+                    )
+                ],
+                text=dict(
+                    format=dict(
+                        type="json_schema",
+                        name="side_inspection",
+                        strict=True,
+                        schema=schema,
+                    )
+                ))
         except Exception as exc:
             category = {"APITimeoutError": "timeout", "AuthenticationError": "authentication", "RateLimitError": "rate_limit"}.get(type(exc).__name__, "provider_failure")
             request_id = getattr(exc, "request_id", None)
