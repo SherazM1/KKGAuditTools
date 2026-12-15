@@ -16,6 +16,21 @@ _workers = set()
 _worker_guard = threading.Lock()
 
 
+def _box_diagnostic(box):
+    """Describe returned coordinates without repairing evidence or scoring it."""
+    from .inspection_localization import _numbers
+    if box is None:
+        return "Missing localization"
+    if not _numbers(box, 4):
+        return "INVALID: malformed/nonfinite xywh"
+    x, y, w, h = box
+    if min(w, h) <= 0:
+        return "INVALID: non-positive width/height"
+    if min(x, y) < 0 or x+w > 1 or y+h > 1:
+        return "INVALID: out of bounds"
+    return "In bounds"
+
+
 def _localization_preview(path, evidence):
     """Local diagnostic overlay only; never used for scoring or sent to AI."""
     from PIL import Image, ImageDraw
@@ -28,15 +43,30 @@ def _localization_preview(path, evidence):
     boundary = localization.get("boundary") if isinstance(localization, dict) else None
     if isinstance(boundary, (list, tuple)) and len(boundary) == 4 and all(_numbers(p, 2) and min(p) >= 0 and max(p) <= 1 for p in boundary):
         draw.line([(x*width, y*height) for x,y in [*boundary, boundary[0]]], fill="blue", width=3)
+    invalid = []
     for observation in evidence.get("observations", []):
         if not isinstance(observation, dict):
             continue
         box = observation.get("box")
-        if _numbers(box, 4):
+        status = _box_diagnostic(box)
+        number = str(observation.get("number"))
+        if status == "In bounds":
             x, y, w, h = box
-            if min(x,y) >= 0 and min(w,h) > 0 and x+w <= 1 and y+h <= 1:
-                draw.rectangle((x*width,y*height,(x+w)*width,(y+h)*height), outline="red", width=2)
-                draw.text((x*width,y*height), str(observation.get("number")), fill="red", stroke_width=1, stroke_fill="white")
+            draw.rectangle((x*width,y*height,(x+w)*width,(y+h)*height), outline="red", width=2)
+            draw.text((x*width,y*height), number, fill="red", stroke_width=1, stroke_fill="white")
+        elif status.startswith("INVALID"):
+            invalid.append(f"{number}: {status}")
+            if status == "INVALID: out of bounds":
+                x, y, w, h = box
+                # Only the preview is clipped to the canvas. The stored values,
+                # validation decisions and provider observations remain untouched.
+                left, top = max(0, x), max(0, y)
+                right, bottom = min(1, x+w), min(1, y+h)
+                if left < right and top < bottom:
+                    draw.rectangle((left*width,top*height,right*width,bottom*height), outline="orange", width=3)
+                    draw.text((left*width,top*height), number+" INVALID (clipped preview)", fill="orange", stroke_width=1, stroke_fill="black")
+    for index, label in enumerate(invalid):
+        draw.text((4,4+index*14), label, fill="orange", stroke_width=1, stroke_fill="black")
     return preview
 
 
@@ -292,12 +322,13 @@ def _render_batch(store, batch_id, settings):
                              localization=evidence["localization"], backend_validation=evidence.get("backend_validation")))
                 path = store.image_path(batch_id, item["upload_id"])
                 if path.is_file() and st.checkbox("View assigned production regions", key=f"inspection_regions_{batch_id}_{item['upload_id']}"):
-                    st.image(_localization_preview(path, evidence), caption="Returned evidence: blue product-area boundary; red numbered slots. Geometry consistency does not prove fixture selection.")
+                    st.image(_localization_preview(path, evidence), caption="Returned evidence: blue boundary; red in-bounds slots; orange INVALID coordinates (clipped preview only). Raw coordinates remain in the table/JSON. Geometry consistency does not prove fixture selection.")
             for observed in evidence.get("observations", []):
                 if isinstance(observed, dict):
                     evidence_rows.append(dict(Upload=item["index"], Filename=item["filename"], Position=str(observed.get("number")),
                                               Observed=str(observed.get("identity") or ""), Variants=str(observed.get("variants")), State=str(observed.get("state")),
                                               Location=str(observed.get("location_state", "historical: unavailable")), Box=str(observed.get("box")),
+                                              Coordinates=_box_diagnostic(observed.get("box")),
                                               Surface=str(observed.get("surface")), LocationReasons=str(observed.get("location_reasons"))))
         if evidence_rows:
             st.dataframe(evidence_rows, hide_index=True)
