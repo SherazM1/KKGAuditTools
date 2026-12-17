@@ -132,12 +132,12 @@ def validated_cached(store, key, positions):
                                     tuple(PositionException(**e) for e in response["exceptions"]),
                                     observations=tuple(PositionObservation(**o) for o in response["observations"]),
                                     localization=response["localization"], provider_correspondence=response["provider_correspondence"],
-                                    backend_validation=response["backend_validation"])
+                                    backend_validation=response["backend_validation"], row_spans=tuple(response["row_spans"]))
         # An old all-IDs-checked assertion is not usable evidence, even if a
         # cache envelope is misplaced under a current key.
-        ObservedComparison(parsed.provider_correspondence, parsed.observations, localization=parsed.localization).validate(positions)
+        ObservedComparison(parsed.provider_correspondence, parsed.observations, localization=parsed.localization, row_spans=parsed.row_spans).validate(positions)
         status = parsed.validate({p.position_id for p in positions})
-        recomputed = compare_observations(positions, ObservedComparison(parsed.provider_correspondence, parsed.observations, localization=parsed.localization))
+        recomputed = compare_observations(positions, ObservedComparison(parsed.provider_correspondence, parsed.observations, localization=parsed.localization, row_spans=parsed.row_spans))
         if cached["status"] != status or any(getattr(parsed, key) != getattr(recomputed, key) for key in ("outcome", "coverage", "correspondence", "checked", "unresolved", "exceptions", "backend_validation")):
             return None
         return cached

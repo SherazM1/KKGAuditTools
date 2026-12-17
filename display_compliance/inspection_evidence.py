@@ -86,15 +86,15 @@ def compare_observations(positions, evidence: ObservedComparison):
     evidence.validate(positions)
     layout = reviewed_layout(positions)
     localization = validate_localization(positions, evidence, layout)
-    located = evidence.correspondence == "established" and not layout["requires_review"] and localization["established"]
     observations = {o.number: o for o in evidence.observations}
     known_names = [p.name for p in positions]
     checked, unresolved, exceptions, reasons = [], [], [], {}
     for expected in positions:
         observed = observations[expected.number]
+        positional = localization["positions"][expected.position_id]
         issues, missing = [], []
-        if not located:
-            missing.append("Positional correspondence is uncertain")
+        if positional["state"] != "verified":
+            missing.extend(positional["reasons"] or ["Positional correspondence is unverified"])
         elif observed.state == "empty":
             checked.append(expected.position_id)
             exceptions.append(PositionException(expected.position_id, "empty", "Corresponding lane observed empty"))
@@ -132,13 +132,13 @@ def compare_observations(positions, evidence: ObservedComparison):
         if issues or missing:
             reasons[str(expected.number)] = issues+missing
     outcome = "mismatch" if any(e.kind != "unable_to_verify" for e in exceptions) else "needs_review" if unresolved else "match"
-    correspondence = "established" if located else "unavailable" if evidence.correspondence == "unavailable" else "uncertain"
+    correspondence = "established" if localization["established"] else "unavailable" if evidence.correspondence == "unavailable" else "uncertain"
     result = ComparisonResponse(outcome, "incomplete" if unresolved else "complete", correspondence,
                                 tuple(checked), tuple(unresolved), tuple(exceptions), evidence.usage, evidence.request_id, evidence.observations,
                                 evidence.correspondence, dict(saved_layout_valid=not layout["requires_review"], layout_reasons=layout.get("reasons", []),
                                     affected_positions=[p.number for p in positions if p.position_id in unresolved or any(e.position_id == p.position_id for e in exceptions)],
                                     comparison_reasons=reasons, localization=localization,
-                                    backend_correspondence=correspondence), evidence.localization)
+                                    backend_correspondence=correspondence), evidence.localization, evidence.row_spans)
     result.validate({p.position_id for p in positions})
     return result
 

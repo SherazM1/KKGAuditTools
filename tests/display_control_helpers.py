@@ -17,13 +17,18 @@ def localized_evidence(positions, evidence):
         observations.append(replace(observation, box=box, location_state="located", surface="front_slot", location_reasons=()))
     def row(group):
         return dict(state="located", numbers=[p.number for p in sorted(positions, key=lambda p: p.lane) if p.group == group])
-    return replace(evidence, observations=tuple(observations), localization=dict(
+    spans = []
+    for index,group in enumerate(groups):
+        top,bottom = .05+index*.9/len(groups),.05+(index+1)*.9/len(groups)
+        spans.append(dict(group=group,top_left=[.05,top],top_right=[.95,top],
+                          bottom_left=[.05,bottom],bottom_right=[.95,bottom],visibility="located",reasons=[]))
+    return replace(evidence, observations=tuple(observations), row_spans=tuple(spans), localization=dict(
         coordinate_space="normalized_production_xywh_top_left", boundary=[[.05,.05],[.95,.05],[.95,.95],[.05,.95]],
         scope="front_facing", first_row=row(groups[0]), last_row=row(groups[-1]), reasons=[]))
 
 
 def observation_wire(evidence):
-    data = dict(correspondence=evidence.correspondence, localization=evidence.localization, observations=[])
+    data = dict(correspondence=evidence.correspondence, localization=evidence.localization, row_spans=evidence.row_spans, observations=[])
     for observation in evidence.observations:
         row = asdict(observation)
         row["variants"] = [dict(key=k, value=v) for k, v in observation.variants.items()]

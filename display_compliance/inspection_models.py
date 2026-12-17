@@ -4,10 +4,10 @@ import json
 import math
 from typing import Protocol
 
-PROMPT_VERSION = "localized-physical-slots-v5"
-SCHEMA_VERSION = "localized-observations-v3"
-CHECKER_VERSION = "production-localization-checker-v5"
-CONFIG_VERSION = "localized-control-inspection-v5"
+PROMPT_VERSION = "physical-row-spans-v8"
+SCHEMA_VERSION = "row-span-observations-v4"
+CHECKER_VERSION = "row-span-position-checker-v7"
+CONFIG_VERSION = "row-span-inspection-v7"
 REFERENCE_MODE = "structured_map_only"
 IMAGE_VERSION = "oriented-rgb-jpeg90-v1"
 MAX_POSITIONS = 160
@@ -176,6 +176,7 @@ class ObservedComparison:
     usage: dict = field(default_factory=dict)
     request_id: str | None = None
     localization: dict = field(default_factory=dict)
+    row_spans: tuple[dict, ...] = ()  # Raw production geometry, never inferred for historical results.
 
     @classmethod
     def from_json(cls, text):
@@ -190,10 +191,12 @@ class ObservedComparison:
             return obj
         try:
             data = json.loads(text, object_pairs_hook=unique_object)
-            if not isinstance(data, dict) or set(data) != {"correspondence", "observations", "localization"}:
+            if not isinstance(data, dict) or set(data) != {"correspondence", "observations", "localization", "row_spans"}:
                 raise ValueError("Per-position observed evidence is required; overall match assertions are unsupported.")
             if not isinstance(data["observations"], list) or not 1 <= len(data["observations"]) <= MAX_POSITIONS:
                 raise ValueError("Explicit bounded observations are required.")
+            if not isinstance(data["row_spans"], list) or not 1 <= len(data["row_spans"]) <= MAX_POSITIONS:
+                raise ValueError("Explicit bounded row spans are required.")
             observations = []
             for item in data["observations"]:
                 if not isinstance(item, dict) or set(item) != {"number", "identity", "variants", "state", "location_state", "box", "surface", "location_reasons"}:
@@ -207,7 +210,7 @@ class ObservedComparison:
                     variants[pair["key"]] = pair["value"]
                 observations.append(PositionObservation(item["number"], item["identity"], variants, item["state"],
                     item["location_state"], item["box"], item["surface"], item["location_reasons"]))
-            return cls(data["correspondence"], tuple(observations), localization=data["localization"])
+            return cls(data["correspondence"], tuple(observations), localization=data["localization"], row_spans=tuple(data["row_spans"]))
         except (TypeError, KeyError, json.JSONDecodeError, RecursionError) as exc:
             raise ValueError("Malformed per-position observations.") from exc
 
@@ -251,6 +254,7 @@ class ComparisonResponse:
     provider_correspondence: str | None = None
     backend_validation: dict = field(default_factory=dict)
     localization: dict = field(default_factory=dict)
+    row_spans: tuple[dict, ...] = ()
 
     def validate(self, expected_ids):
         if self.outcome not in ("match", "mismatch", "needs_review") or self.coverage not in ("complete", "incomplete", "uncertain") or self.correspondence not in ("established", "uncertain", "unavailable"):
@@ -272,8 +276,69 @@ class ComparisonResponse:
             (unresolved if e.kind == "unable_to_verify" else mismatches).add(e.position_id)
         if unresolved != set(self.unresolved) or not mismatches.issubset(self.checked):
             raise ValueError("Exceptions disagree with checked/unresolved accounting.")
-        if self.correspondence != "established" and (self.checked or mismatches):
-            raise ValueError("Positions cannot be verified without established correspondence.")
+        from .inspection_localization import DECISION_VERSION, VERIFICATION_CHECKS
+        if not isinstance(self.backend_validation, dict):
+            raise ValueError("Backend validation must be an object.")
+        verification = self.backend_validation.get("localization", {})
+        if not isinstance(verification, dict):
+            raise ValueError("Localization verification must be an object.")
+        states = verification.get("positions", {})
+        if not isinstance(states, dict) or any(not isinstance(state, dict) for state in states.values()):
+            raise ValueError("Position verification records must be objects.")
+        if verification.get("decision_version") != DECISION_VERSION or set(states) != set(expected_ids):
+            raise ValueError("Explicit current position verification is required for every position.")
+        position_numbers = [state.get("number") for state in states.values()]
+        if any(type(number) is not int for number in position_numbers):
+            raise ValueError("Position verification addresses must be integers.")
+        numbers = set(position_numbers)
+        if len(numbers) != len(expected_ids):
+            raise ValueError("Position verification addresses must be complete and unique.")
+        global_state = verification.get("global_verification", {})
+        if not isinstance(global_state, dict):
+            raise ValueError("Global verification must be an object.")
+        row_states = verification.get("rows", {})
+        if not isinstance(row_states, dict) or any(not isinstance(row, dict) for row in row_states.values()):
+            raise ValueError("Row verification records must be objects.")
+        if global_state.get("state") not in ("verified", "unverified") or not row_states:
+            raise ValueError("Explicit global and row verification are required.")
+        row_members = []
+        verified_row_members = set()
+        for row in row_states.values():
+            if row.get("state") not in ("verified", "unverified") or not isinstance(row.get("positions"), list):
+                raise ValueError("Invalid row verification.")
+            positions = row["positions"]
+            if any(type(number) is not int for number in positions):
+                raise ValueError("Row verification positions must be integers.")
+            if len(set(positions)) != len(positions):
+                raise ValueError("Row verification positions must be unique within each row.")
+            row_members.extend(positions)
+            if row["state"] == "verified":
+                verified_row_members.update(positions)
+        if len(set(row_members)) != len(row_members):
+            raise ValueError("Row verification positions must be unique across rows.")
+        if len(row_members) != len(numbers) or set(row_members) != numbers:
+            raise ValueError("Rows must account for every verification address exactly once.")
+        for state in states.values():
+            if (state.get("state") not in ("verified", "unverified")
+                    or not isinstance(state.get("reasons"), list)
+                    or not isinstance(state.get("dependencies"), list)
+                    or any(type(n) is not int or n not in numbers for n in state["dependencies"])):
+                raise ValueError("Invalid position verification state/reasons/dependencies.")
+            if state["state"] == "verified":
+                checks = state.get("checks")
+                if not isinstance(checks, list) or any(type(entry) is not str for entry in checks):
+                    raise ValueError("Verified positions require structural checks as a list of strings.")
+                if (state["reasons"] or set(checks) != set(VERIFICATION_CHECKS)
+                        or state["number"] not in verified_row_members):
+                    raise ValueError("Verified positions require affirmative structural checks.")
+            if state["state"] == "unverified" and not state["reasons"]:
+                raise ValueError("Unverified positions require specific reasons.")
+        if self.checked and (verification.get("global_verification", {}).get("state") != "verified"
+                             or any(states[pid]["state"] != "verified" for pid in self.checked)):
+            raise ValueError("Checked positions require independently supported correspondence.")
+        all_verified = all(state["state"] == "verified" for state in states.values())
+        if (self.correspondence == "established") != all_verified:
+            raise ValueError("Aggregate correspondence disagrees with position verification.")
         if (self.coverage == "complete") != (not self.unresolved and self.correspondence == "established"):
             raise ValueError("Coverage disagrees with position accounting.")
         calculated = "mismatch" if mismatches else "needs_review" if self.unresolved or self.coverage != "complete" else "match"

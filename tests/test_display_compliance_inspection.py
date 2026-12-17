@@ -494,7 +494,7 @@ def test_allowance_floor_ignores_retained_optional_variants(setup):
     request = replace(plan.requests[0], positions=positions)
     assert any("promo_text" in position["variants"] for position in control["positions"])
     assert request.positions[0].variants == {"pack_count": "4"}
-    assert request_allowance(request, settings)["required_observation_token_floor"] == 512
+    assert request_allowance(request, settings)["required_observation_token_floor"] == 608
 
 
 @pytest.mark.parametrize("number", [0, MAX_POSITIONS + 1])
@@ -588,6 +588,47 @@ def test_sdk_incomplete_refused_invalid_results_record_usage_and_never_cache(set
     item = store.load(batch["batch_id"])["items"][0]
     assert item["status"] == "error" and len(calls) == 1 and item["usage"]["input"] == 100
     assert item["estimated_cost_microusd"] == 120 and store.cached(item["cache_key"]) is None
+
+
+@pytest.mark.parametrize("known_usage", [True, False])
+@pytest.mark.parametrize("payload", ["match", "mismatch", "truncated"])
+def test_output_limit_never_promotes_partial_evidence_or_retries(setup, known_usage, payload):
+    store, b, settings = setup
+    positions = approved_context(store.baselines, b.baseline_id, b.sides[0].side_id)[2]
+    evidence = Stub().compare(SimpleNamespace(positions=positions))
+    if payload == "mismatch":
+        evidence = replace(evidence, observations=(replace(evidence.observations[0], identity="Unexpected product"), *evidence.observations[1:]))
+    text = json.dumps(observation_wire(evidence))
+    if payload == "truncated":
+        text = text[:-20]
+    calls, initializations = [], []
+    def factory(**kwargs):
+        initializations.append(kwargs)
+        def respond(**kwargs):
+            calls.append(kwargs)
+            return SimpleNamespace(status="incomplete", output_text=text,
+                incomplete_details=SimpleNamespace(reason="max_output_tokens"), _request_id="output-limit-test",
+                usage=SimpleNamespace(input_tokens=100, output_tokens=4000,
+                    input_tokens_details=SimpleNamespace(cached_tokens=0)) if known_usage else None)
+        return SimpleNamespace(responses=SimpleNamespace(create=respond), close=lambda: None)
+    provider = OpenAIComparisonProvider(settings, client_factory=factory)
+    batch = create(store, b, settings, provider)
+    run_batch(store, batch["batch_id"], settings, provider)
+    run_batch(store, batch["batch_id"], settings, provider)
+    item = store.load(batch["batch_id"])["items"][0]
+    assert item["status"] == "error" and item["error_category"] == "incomplete_or_refused"
+    assert item["response"] is None and item["checked_count"] is None
+    assert item["provider_request_id"] == "output-limit-test"
+    assert len(calls) == item["request_count"] == 1 and initializations[0]["max_retries"] == 0
+    assert calls[0]["max_output_tokens"] == 4000 and store.cached(item["cache_key"]) is None
+    if known_usage:
+        assert item["usage"]["input"] == 100 and item["usage"]["output"] == 4000
+        assert item["estimated_cost_microusd"] == item["accounted_microusd"] == 18075
+        assert not item["usage_unknown"]
+    else:
+        assert all(value is None for value in item["usage"].values())
+        assert item["estimated_cost_microusd"] is None and item["usage_unknown"]
+        assert item["accounted_microusd"] == item["reservation_microusd"] == 318000
 
 
 def test_stop_during_request_keeps_inflight_result_and_does_not_start_next(setup):

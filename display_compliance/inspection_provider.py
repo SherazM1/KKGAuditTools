@@ -119,6 +119,15 @@ def response_schema():
             scope=dict(type="string", enum=["front_facing", "uncertain", "unavailable"]),
             first_row=edge_row, last_row=edge_row, reasons=reason_codes,
         )),
+        row_spans=dict(type="array", minItems=1, maxItems=MAX_POSITIONS, items=obj(dict(
+            group=dict(type="integer", minimum=1, maximum=MAX_POSITIONS),
+            top_left=dict(anyOf=[point, dict(type="null")]),
+            top_right=dict(anyOf=[point, dict(type="null")]),
+            bottom_left=dict(anyOf=[point, dict(type="null")]),
+            bottom_right=dict(anyOf=[point, dict(type="null")]),
+            visibility=dict(type="string", enum=["located", "uncertain", "unlocatable"]),
+            reasons=reason_codes,
+        ))),
         correspondence=dict(type="string", enum=["established", "uncertain", "unavailable"]),
         observations=dict(type="array", minItems=1, maxItems=MAX_POSITIONS, items=obj(dict(
             number=dict(type="integer", minimum=1, maximum=MAX_POSITIONS),
@@ -163,14 +172,29 @@ def comparison_prompt(request: ComparisonRequest):
         "independent of product identity; do not renumber or reorder positions to follow products. "
         "accounting for reasonable camera/perspective differences; "
         "do not use product identity alone to remap swapped lanes. If camera angle, crop, occlusion, or framing prevents "
-        "reliable correspondence, or layout requires_review is true, return correspondence uncertain/unavailable and "
-        "unable_to_verify observations. A cropped first row is not row 1 of the full layout. "
+        "reliable correspondence, or layout requires_review is true, return correspondence uncertain/unavailable when appropriate. "
+        "Mark affected locations uncertain/unlocatable. Preserve readable identity/attribute evidence without implying "
+        "verified positional correspondence. Use observation state unable_to_verify when product evidence itself cannot be read reliably. "
+        "A cropped first row is not row 1 of the full layout. "
         "First locate the single target FRONT-FACING PRODUCT AREA from fixture structure, not recognized products. "
         "The boundary tightly encloses all physical slot rows including vacant lanes, excluding headers, signage, "
         "background merchandise and side-facing stacks. If scope is ambiguous or multiple fixtures fit, mark scope uncertain. "
         "Return localization.coordinate_space normalized_production_xywh_top_left: all coordinates are fractions of "
         "the oriented submitted production image (x rightward, y downward), never reference coordinates. "
         "Return boundary as four [x,y] points in TL,TR,BR,BL order, or null if not locatable. "
+        "BEFORE assigning slot observations, establish the saved physical groups top-to-bottom, "
+        "including the first and last row. Return row_spans with EXACTLY ONE entry for EVERY saved group ID, "
+        "using its saved lane count even when row lengths differ. Each span describes the full physical row "
+        "including empty lanes: top_left, top_right, bottom_left, bottom_right [x,y] endpoints, visibility "
+        "located/uncertain/unlocatable, and up to three bounded reasons codes. "
+        "Bound the row’s front-facing product-slot region from leftmost to rightmost lane, "
+        "including product faces and vacant slot areas. Exclude headers, side stacks, and neighboring-row products. "
+        "Allow perspective slope and different row heights. Do not divide the image into equal horizontal bands. "
+        "All endpoints use the SAME "
+        "oriented submitted production-image fractions as the boundary; they are not relative to the area or reference. "
+        "Do not invent a span for a missing row: use visibility unlocatable and ALL four endpoints null. "
+        "Keep missing groups in their saved addresses; never compress later rows upward. Then observe slots "
+        "within each saved group and lane. Use physical structure, never product names, to establish rows. "
         "For each SAVED number return the axis-aligned production box [x,y,width,height] of that physical front slot, "
         "location_state located/uncertain/unlocatable, surface, and up to three short location_reasons codes. "
         "Use null box for unlocatable slots; never fabricate boxes. Identify first_row and last_row coverage with "
@@ -202,7 +226,8 @@ def request_allowance(request, settings):
     neutral_request.validate_layout()
     # Planning estimate for area/edge evidence plus each box/state/reason/identity.
     # It is neither tokenizer proof nor a guarantee that a response will fit.
-    observation_floor = 256 + sum(
+    row_floor = 96 * len({slot.group for slot in neutral_request.positions})
+    observation_floor = 256 + row_floor + sum(
         112 + 16 * len(slot.required_attributes)
         for slot in neutral_request.positions
     )
@@ -220,7 +245,9 @@ def request_allowance(request, settings):
                 reference_mode=REFERENCE_MODE, production_image_count=1, reference_image_count=0,
                 required_observation_count=len(request.positions), schema_version=SCHEMA_VERSION,
                 required_observation_token_floor=observation_floor,
-                output_planning_version="localization-fields-estimate-v2", output_capacity_is_estimate=True,
+                required_row_count=len({slot.group for slot in neutral_request.positions}),
+                row_span_token_estimate=row_floor,
+                output_planning_version="row-span-fields-estimate-v3", output_capacity_is_estimate=True,
                 context_utf8_bytes=text_bytes, image_token_upper_bound=image_tokens, image_patch_counts=patch_counts,
                 output_token_cap=settings.output_cap, bound_version="documented-context-ceiling-v1",
                 pricing_version=PRICING_VERSION, pricing_source=PRICING_SOURCE, tokenization_source=TOKEN_SOURCE,
@@ -317,6 +344,7 @@ class OpenAIComparisonProvider:
                     raw = json.loads(text)
                     if isinstance(raw, dict):
                         evidence = dict(localization=raw.get("localization"),
+                                        row_spans=raw.get("row_spans") if isinstance(raw.get("row_spans"), list) else [],
                                         correspondence=raw.get("correspondence"),
                                         observations=raw.get("observations") if isinstance(raw.get("observations"), list) else [],
                                         raw_response=text,

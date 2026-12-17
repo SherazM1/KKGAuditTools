@@ -71,7 +71,12 @@ def shifted_background_scene():
                                                (.15+(p.lane-1)*.25,y,.18,height),"front_slot",()))
     def edge(group):
         return dict(state="located",numbers=[p.number for p in positions if p.group == group])
-    sample = ObservedComparison("established",tuple(observations),localization=dict(
+    spans = []
+    for group in range(1,rows+1):
+        top,height = (.07,.08) if group==1 else (.25+(group-2)*.17,.12)
+        spans.append(dict(group=group,top_left=[.15,top],top_right=[.83,top],
+            bottom_left=[.15,top+height],bottom_right=[.83,top+height],visibility="located",reasons=[]))
+    sample = ObservedComparison("established",tuple(observations),row_spans=tuple(spans),localization=dict(
         coordinate_space="normalized_production_xywh_top_left",
         boundary=[[.08,.04],[.92,.04],[.92,.96],[.08,.96]],scope="front_facing",
         first_row=edge(1),last_row=edge(rows),reasons=[]))
@@ -86,7 +91,8 @@ def test_mislabelled_background_expanded_boundary_and_shifted_rows_lose_bottom()
     assert all(o.surface == "front_slot" and o.location_state == "located" for o in sample.observations)
     # Isolate the actual structural failure: every supplied box is contained and
     # rows/lanes are ordered, but no assigned last-row box reaches the area bottom.
-    assert decision["reasons"] == ["last_row_edge_not_supported"]
+    assert "last_row_edge_not_supported" in decision["reasons"]
+    assert "last_row_span_edge_not_supported" in decision["reasons"]
     assert decision["affected_positions"] == sample.localization["last_row"]["numbers"]
     assert not decision["established"] and result.correspondence == "uncertain"
     assert result.outcome == "needs_review" and not result.checked
@@ -156,7 +162,11 @@ def test_valid_perspective_variable_rows_and_stable_numbers(positions):
             corners.append(production(px,py))
         left,top = min(p[0] for p in corners), min(p[1] for p in corners)
         observations.append(replace(o, box=(left,top,max(p[0] for p in corners)-left,max(p[1] for p in corners)-top)))
-    sample = replace(sample, observations=tuple(observations), localization={**sample.localization,"boundary":boundary})
+    spans = []
+    for span in sample.row_spans:
+        spans.append({**span, **{key:list(production((span[key][0]-.05)/.9,(span[key][1]-.05)/.9))
+                                 for key in ("top_left","top_right","bottom_left","bottom_right")}})
+    sample = replace(sample, observations=tuple(observations), row_spans=tuple(spans), localization={**sample.localization,"boundary":boundary})
     result = compare_observations(positions, sample)
     assert result.outcome == "match"
     assert result.observations == sample.observations

@@ -44,6 +44,16 @@ def _localization_preview(path, evidence):
     if isinstance(boundary, (list, tuple)) and len(boundary) == 4 and all(_numbers(p, 2) and min(p) >= 0 and max(p) <= 1 for p in boundary):
         draw.line([(x*width, y*height) for x,y in [*boundary, boundary[0]]], fill="blue", width=3)
     invalid = []
+    for span in evidence.get("row_spans", []):
+        if not isinstance(span, dict):
+            continue
+        points = [span.get(k) for k in ("top_left","top_right","bottom_right","bottom_left")]
+        label = f"Group {span.get('group')}: {span.get('visibility')} {span.get('reasons', [])}"
+        if all(_numbers(p,2) and min(p)>=0 and max(p)<=1 for p in points):
+            draw.line([(x*width,y*height) for x,y in points+[points[0]]],fill="green",width=3)
+            draw.text((points[0][0]*width,points[0][1]*height),label,fill="green",stroke_width=1,stroke_fill="white")
+        else:
+            invalid.append(label+" (row geometry unavailable/INVALID)")
     for observation in evidence.get("observations", []):
         if not isinstance(observation, dict):
             continue
@@ -249,12 +259,48 @@ def _cached_exports(batch_json):
     return export_diagnostics(json.loads(batch_json))
 
 
+def _finding_rows(batch, item):
+    """Read stored recognition and decisions separately, including historical evidence."""
+    evidence = item.get("response") or item.get("observed_evidence") or {}
+    observations = {o["number"]: o for o in evidence.get("observations", []) if isinstance(o, dict) and type(o.get("number")) is int}
+    exceptions = {e["position_id"]: e for e in evidence.get("exceptions", []) if isinstance(e, dict) and type(e.get("position_id")) is str}
+    localization = evidence.get("backend_validation", {}).get("localization", {})
+    verification = localization.get("positions", {})
+    rows = []
+    for p in batch["expected_positions"]:
+        observed = observations.get(p["number"], {})
+        position = verification.get(p["position_id"], {})
+        exception = exceptions.get(p["position_id"], {})
+        reasons = list(position.get("reasons", []))
+        location_reasons = observed.get("location_reasons") or []
+        reasons.extend(location_reasons if isinstance(location_reasons, (list, tuple)) else [str(location_reasons)])
+        if not position:
+            reasons.extend(localization.get("reasons", []))
+        reasons = list(dict.fromkeys(str(reason) for reason in reasons))
+        if position.get("state") == "verified":
+            finding = ("Confirmed discrepancy" if exception.get("kind") in ("wrong_product", "empty")
+                       else "Review required" if exception else "Verified match")
+        elif position:
+            finding = "Review required; not compared"
+        else:
+            finding = "Historical finding: " + str(exception.get("kind") or evidence.get("outcome") or item.get("status"))
+        rows.append(dict(Filename=item["filename"], Position=p["number"], Expected=p["name"],
+            RequiredVariants=str(p["variants"]), Observed=observed.get("identity") or ("No product observed (empty)" if observed.get("state") == "empty" else "Not recorded/readable"),
+            ObservedVariants=str(observed.get("variants", {})), Recognition=observed.get("state", "Not recorded"),
+            PositionalVerification=position.get("state", "Historical: no position verification"),
+            LocalizationReasons="; ".join(reasons), AmbiguityDependencies=str(position.get("dependencies", [])),
+            Finding=finding, ComparisonReason=exception.get("observed", ""), RawBox=str(observed.get("box"))))
+    return rows
+
+
 def _render_batch(store, batch_id, settings):
     """Polling, opening and downloading only read stored results; never execute AI."""
     batch = store.load(batch_id)
     if batch_work_active(batch) and (not lease_valid(batch) or any(i.get("submission_state") == "uncertain" for i in batch["items"])):
         st.warning("Blocked: this batch has expired or has uncertain worker/submission activity. Reservations and processing claims are retained. It will not be retried automatically; safe recovery requires investigation.")
     summary = batch_summary(batch)
+    counts = summary["counts"]
+    st.caption(f"Automatic pass: {counts['match']}; confirmed discrepancy: {counts['mismatch']}; exception queue: {counts['needs_review']+counts['error']}.")
     done = sum(i["status"] not in ("pending", "processing", "stopped") for i in batch["items"])
     st.progress(done/len(batch["items"]), text=f"{done} of {len(batch['items'])} results recorded · {batch['status']}")
     if batch["execution_kind"] == "mock":
@@ -263,6 +309,7 @@ def _render_batch(store, batch_id, settings):
     spend = "unknown / not yet reported" if summary["reported_estimated_microusd"] is None else f"USD {summary['reported_estimated_microusd']/1e6:.6f} (known-cost subtotal)"
     st.caption(f"Reported estimated new spend: {spend}; accounted/reserved allowance: USD {summary['accounted_microusd']/1e6:.4f}; {summary['unknown_usage_count']} unknown-usage reservations retained. {summary['reused']} reused results have zero new processing charge.")
     st.caption(f"Recorded processing: {summary['processing_seconds']:.2f}s; {summary['request_count']} fresh requests. Per-image and provider timing are available in diagnostics.")
+    show_passed = st.checkbox("Show automatically passed photo evidence", key=f"inspection_show_passed_{batch_id}")
     if batch["status"] in ("running", "ready"):
         if st.button("Stop Before Next Image", key=f"inspection_stop_{batch_id}"):
             stop_batch(store, batch_id)
@@ -283,11 +330,16 @@ def _render_batch(store, batch_id, settings):
         st.info("This saved batch used an older inspection mode/configuration. Its results remain historical; create a new batch for structured-map-only checking.")
     if any(i["status"] == "processing" for i in batch["items"]):
         st.caption("An in-flight or interrupted claim retains its reservation. It is never retried automatically.")
-    expected = {p["position_id"]: p for p in batch["expected_positions"]}
     for item in batch["items"]:
-        if (item["status"] == "match" and not item["reused"] and not item["duplicate_of"] and not item.get("cache_warning")):
+        if (not show_passed and item["status"] == "match" and not item["reused"] and not item["duplicate_of"] and not item.get("cache_warning")):
             continue
         label = f"{item['index']}. {item['filename']} · {item['status']}"
+        response = item.get("response") or {}
+        if (
+            item["status"] == "mismatch"
+            and response.get("coverage") != "complete"
+        ):
+            label += " . additional positions need review"
         if item["reused"]:
             label += " · reused analysis"
         if item["duplicate_of"]:
@@ -299,15 +351,8 @@ def _render_batch(store, batch_id, settings):
                 st.write("Identical normalized photo; not independent evidence of a separate physical display.")
             if item["error_category"]:
                 st.write(f"Processing state: {item['error_category']}. No automatic retry.")
-            if item["response"]:
-                rows = []
-                for exception in item["response"]["exceptions"]:
-                    p = expected[exception["position_id"]]
-                    rows.append(dict(Position=p["number"], Expected=p["name"], Variants=str(p["variants"]),
-                                     Finding={"wrong_product": "Product/variant mismatch", "empty": "Empty lane", "unable_to_verify": "Unable to verify"}[exception["kind"]],
-                                     Observed=exception["observed"]))
-                if rows:
-                    st.dataframe(rows, hide_index=True)
+            if item.get("response") or item.get("observed_evidence"):
+                st.dataframe(_finding_rows(batch, item), hide_index=True)
             path = store.image_path(batch_id, item["upload_id"])
             if path.is_file():
                 st.image(str(path), caption=f"Upload {item['index']}: {item['filename']}")
@@ -319,10 +364,11 @@ def _render_batch(store, batch_id, settings):
             evidence = item.get("response") or item.get("observed_evidence") or {}
             if evidence.get("localization"):
                 st.json(dict(upload=item["index"], provider_correspondence=evidence.get("provider_correspondence", evidence.get("correspondence")),
-                             localization=evidence["localization"], backend_validation=evidence.get("backend_validation")))
+                             localization=evidence["localization"], row_spans=evidence.get("row_spans", "Historical: not recorded"),
+                             backend_validation=evidence.get("backend_validation")))
                 path = store.image_path(batch_id, item["upload_id"])
-                if path.is_file() and st.checkbox("View assigned production regions", key=f"inspection_regions_{batch_id}_{item['upload_id']}"):
-                    st.image(_localization_preview(path, evidence), caption="Returned evidence: blue boundary; red in-bounds slots; orange INVALID coordinates (clipped preview only). Raw coordinates remain in the table/JSON. Geometry consistency does not prove fixture selection.")
+                if path.is_file() and st.checkbox(f"View assigned production regions: {item[ 'filename']}", key=f"inspection_regions_{batch_id}_{item['upload_id']}"):
+                    st.image(_localization_preview(path, evidence), caption=f"{item['filename']}: blue boundary; green group spans; red in-bounds slots; orange INVALID coordinates (clipped preview only). Raw evidence remains in JSON. Geometry consistency does not prove fixture selection.")
             for observed in evidence.get("observations", []):
                 if isinstance(observed, dict):
                     evidence_rows.append(dict(Upload=item["index"], Filename=item["filename"], Position=str(observed.get("number")),
