@@ -378,5 +378,5 @@ def _render_batch(store, batch_id, settings):
                                               Surface=str(observed.get("surface")), LocationReasons=str(observed.get("location_reasons"))))
         if evidence_rows:
             st.dataframe(evidence_rows, hide_index=True)
-        st.download_button("Download Inspection JSON", json_text, file_name=f"inspection_{batch_id}.json", mime="application/json", key=f"inspection_json_{batch_id}")
-        st.download_button("Download Inspection CSV", csv_text, file_name=f"inspection_{batch_id}.csv", mime="text/csv", key=f"inspection_csv_{batch_id}")
+        st.download_button("Download the Inspection JSON file", json_text, file_name=f"inspection_{batch_id}.json", mime="application/json", key=f"inspection_json_{batch_id}")
+        st.download_button("Download the Inspection CSV file", csv_text, file_name=f"inspection_{batch_id}.csv", mime="text/csv", key=f"inspection_csv_{batch_id}")
